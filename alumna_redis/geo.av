@@ -1,0 +1,379 @@
+// Redis geospatial index wrapper (GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, ZREM).
+
+import alumna.error { StoreError }
+import alumna_redis.keys { format_prefixed_key, sanitize_error }
+import redis
+
+pub enum GeoUnit {
+  m
+  km
+  ft
+  mi
+
+  pub fn to_wire: String {
+    switch self {
+      case m { "m" }
+      case km { "km" }
+      case ft { "ft" }
+      case mi { "mi" }
+    }
+  }
+}
+
+pub enum GeoSort {
+  asc
+  desc
+
+  pub fn to_wire: String {
+    switch self {
+      case asc { "ASC" }
+      case desc { "DESC" }
+    }
+  }
+}
+
+pub struct GeoMember {
+  pub longitude: String
+  pub latitude: String
+  pub member: String
+}
+
+pub struct GeoPoint {
+  pub longitude: String
+  pub latitude: String
+}
+
+pub struct GeoHit {
+  pub member: String
+  pub distance: String? = nil
+  pub hash: Int? = nil
+  pub coord: GeoPoint? = nil
+}
+
+fn is_numeric_coord(s: String): Bool {
+  bs = s.bytes
+  if bs.size == 0 {
+    return false
+  }
+  i = 0
+  if bs[0] == 45 || bs[0] == 43 {
+    i = 1
+    if bs.size == 1 {
+      return false
+    }
+  }
+  has_digit = false
+  has_dot = false
+  while i < bs.size {
+    b = bs[i]
+    if b >= 48 && b <= 57 {
+      has_digit = true
+    } else if b == 46 && !has_dot {
+      has_dot = true
+    } else {
+      return false
+    }
+    i += 1
+  }
+  has_digit
+}
+
+pub fn build_geoadd_cmd(
+  full_key: String,
+  entries: Array(GeoMember),
+  nx: Bool = false,
+  xx: Bool = false,
+  ch: Bool = false
+): Array(String) | StoreError {
+  if nx && xx {
+    return StoreError { msg: "geo add: nx and xx cannot both be true" }
+  }
+  cmd: Array(String) = ["GEOADD", full_key]
+  if nx {
+    cmd.push("NX")
+  }
+  if xx {
+    cmd.push("XX")
+  }
+  if ch {
+    cmd.push("CH")
+  }
+  for e in entries {
+    if !is_numeric_coord(e.longitude) || !is_numeric_coord(e.latitude) {
+      return StoreError { msg: "geo add: longitude and latitude must be numeric" }
+    }
+    cmd.push(e.longitude)
+    cmd.push(e.latitude)
+    cmd.push(e.member)
+  }
+  cmd
+}
+
+pub fn build_geosearch_cmd(
+  full_key: String,
+  from_lon: String = "",
+  from_lat: String = "",
+  from_member: String = "",
+  radius: String = "",
+  box_width: String = "",
+  box_height: String = "",
+  unit: GeoUnit = :km,
+  sort: GeoSort? = nil,
+  count: Int = 0,
+  any: Bool = false,
+  with_coord: Bool = false,
+  with_dist: Bool = false,
+  with_hash: Bool = false
+): Array(String) | StoreError {
+  has_lonlat = from_lon.size > 0 || from_lat.size > 0
+  has_member = from_member.size > 0
+  if has_lonlat == has_member {
+    return StoreError { msg: "geo search: specify either from_lon/from_lat or from_member" }
+  }
+  if has_lonlat && (from_lon.size == 0 || from_lat.size == 0) {
+    return StoreError { msg: "geo search: both from_lon and from_lat are required" }
+  }
+  has_radius = radius.size > 0
+  has_box = box_width.size > 0 || box_height.size > 0
+  if has_radius == has_box {
+    return StoreError { msg: "geo search: specify either radius or box_width/box_height" }
+  }
+  if has_box && (box_width.size == 0 || box_height.size == 0) {
+    return StoreError { msg: "geo search: both box_width and box_height are required" }
+  }
+  if count < 0 {
+    return StoreError { msg: "geo search: count must be >= 0" }
+  }
+  if any && count == 0 {
+    return StoreError { msg: "geo search: any requires count > 0" }
+  }
+
+  cmd: Array(String) = ["GEOSEARCH", full_key]
+  if has_member {
+    cmd.push("FROMMEMBER")
+    cmd.push(from_member)
+  } else {
+    cmd.push("FROMLONLAT")
+    cmd.push(from_lon)
+    cmd.push(from_lat)
+  }
+  if has_radius {
+    cmd.push("BYRADIUS")
+    cmd.push(radius)
+    cmd.push(unit.to_wire())
+  } else {
+    cmd.push("BYBOX")
+    cmd.push(box_width)
+    cmd.push(box_height)
+    cmd.push(unit.to_wire())
+  }
+  if s = sort {
+    cmd.push(s.to_wire())
+  }
+  if count > 0 {
+    cmd.push("COUNT")
+    cmd.push(count.to_s())
+    if any {
+      cmd.push("ANY")
+    }
+  }
+  if with_coord {
+    cmd.push("WITHCOORD")
+  }
+  if with_dist {
+    cmd.push("WITHDIST")
+  }
+  if with_hash {
+    cmd.push("WITHHASH")
+  }
+  cmd
+}
+
+pub fn parse_geo_pos(reply: redis.Reply): Array(GeoPoint?) | StoreError {
+  arr = reply.as_array() ?? return StoreError { msg: "geopos: unexpected non-array reply" }
+  out: Array(GeoPoint?) = []
+  for item in arr {
+    if item.is_nil() {
+      out.push(nil)
+    } else if pair = item.as_array() {
+      if pair.size >= 2 {
+        lon = pair[0].as_string() ?? ""
+        lat = pair[1].as_string() ?? ""
+        out.push(GeoPoint { longitude: lon, latitude: lat })
+      } else {
+        out.push(nil)
+      }
+    } else {
+      out.push(nil)
+    }
+  }
+  out
+}
+
+pub fn parse_geo_hashes(reply: redis.Reply): Array(String?) | StoreError {
+  arr = reply.as_array() ?? return StoreError { msg: "geohash: unexpected non-array reply" }
+  out: Array(String?) = []
+  for item in arr {
+    if item.is_nil() {
+      out.push(nil)
+    } else {
+      out.push(item.as_string())
+    }
+  }
+  out
+}
+
+pub fn parse_geo_hits(
+  reply: redis.Reply,
+  with_dist: Bool = false,
+  with_hash: Bool = false,
+  with_coord: Bool = false
+): Array(GeoHit) | StoreError {
+  arr = reply.as_array() ?? return StoreError { msg: "geosearch: unexpected non-array reply" }
+  has_extra = with_dist || with_hash || with_coord
+  out: Array(GeoHit) = []
+  for item in arr {
+    if !has_extra {
+      if m = item.as_string() {
+        out.push(GeoHit { member: m })
+      }
+    } else if row = item.as_array() {
+      if row.size == 0 {
+        continue
+      }
+      member = row[0].as_string() ?? ""
+      idx = 1
+      dist: String? = nil
+      hval: Int? = nil
+      coord: GeoPoint? = nil
+      if with_dist && idx < row.size {
+        dist = row[idx].as_string()
+        idx += 1
+      }
+      if with_hash && idx < row.size {
+        hval = row[idx].as_int()
+        idx += 1
+      }
+      if with_coord && idx < row.size {
+        if pair = row[idx].as_array(), pair.size >= 2 {
+          lon = pair[0].as_string() ?? ""
+          lat = pair[1].as_string() ?? ""
+          coord = GeoPoint { longitude: lon, latitude: lat }
+        }
+      }
+      out.push(GeoHit { member: member, distance: dist, hash: hval, coord: coord })
+    }
+  }
+  out
+}
+
+pub const class GeoStore {
+  exec_fn: fn(Array(String)): redis.Reply | redis.RedisError
+  prefix: String
+
+  pub fn initialize(self.exec_fn, self.prefix) {
+  }
+
+  fn run(args: Array(String)): redis.Reply | StoreError {
+    r = (self.exec_fn)(args) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    r
+  }
+
+  pub fn add(
+    name: String,
+    entries: Array(GeoMember),
+    nx: Bool = false,
+    xx: Bool = false,
+    ch: Bool = false
+  ): Int | StoreError {
+    cmd = build_geoadd_cmd(format_prefixed_key(self.prefix, "", name), entries, nx: nx, xx: xx, ch: ch)?
+    if entries.size == 0 {
+      return 0
+    }
+    reply = self.run(cmd)?
+    reply.as_int() ?? 0
+  }
+
+  pub fn pos(name: String, members: Array(String)): Array(GeoPoint?) | StoreError {
+    if members.size == 0 {
+      return []
+    }
+    cmd: Array(String) = ["GEOPOS", format_prefixed_key(self.prefix, "", name)]
+    for m in members {
+      cmd.push(m)
+    }
+    reply = self.run(cmd)?
+    parse_geo_pos(reply)
+  }
+
+  pub fn dist(name: String, member1: String, member2: String, unit: GeoUnit = :m): String? | StoreError {
+    cmd = ["GEODIST", format_prefixed_key(self.prefix, "", name), member1, member2, unit.to_wire()]
+    reply = self.run(cmd)?
+    if reply.is_nil() {
+      return nil
+    }
+    reply.as_string()
+  }
+
+  pub fn hash(name: String, members: Array(String)): Array(String?) | StoreError {
+    if members.size == 0 {
+      return []
+    }
+    cmd: Array(String) = ["GEOHASH", format_prefixed_key(self.prefix, "", name)]
+    for m in members {
+      cmd.push(m)
+    }
+    reply = self.run(cmd)?
+    parse_geo_hashes(reply)
+  }
+
+  pub fn search(
+    name: String,
+    from_lon: String = "",
+    from_lat: String = "",
+    from_member: String = "",
+    radius: String = "",
+    box_width: String = "",
+    box_height: String = "",
+    unit: GeoUnit = :km,
+    sort: GeoSort? = nil,
+    count: Int = 0,
+    any: Bool = false,
+    with_coord: Bool = false,
+    with_dist: Bool = false,
+    with_hash: Bool = false
+  ): Array(GeoHit) | StoreError {
+    cmd = build_geosearch_cmd(
+      format_prefixed_key(self.prefix, "", name),
+      from_lon: from_lon,
+      from_lat: from_lat,
+      from_member: from_member,
+      radius: radius,
+      box_width: box_width,
+      box_height: box_height,
+      unit: unit,
+      sort: sort,
+      count: count,
+      any: any,
+      with_coord: with_coord,
+      with_dist: with_dist,
+      with_hash: with_hash
+    )?
+    reply = self.run(cmd)?
+    parse_geo_hits(reply, with_dist: with_dist, with_hash: with_hash, with_coord: with_coord)
+  }
+
+  pub fn remove(name: String, members: Array(String)): Int | StoreError {
+    if members.size == 0 {
+      return 0
+    }
+    cmd: Array(String) = ["ZREM", format_prefixed_key(self.prefix, "", name)]
+    for m in members {
+      cmd.push(m)
+    }
+    reply = self.run(cmd)?
+    reply.as_int() ?? 0
+  }
+}

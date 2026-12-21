@@ -1,0 +1,193 @@
+// Bottom-up offline unit tests for alumna_redis.store and alumna_redis facade.
+
+import alumna.error { StoreError }
+import alumna_redis
+import alumna_redis.store { RedisStore, parse_rate_limit_reply }
+import redis
+import std.sync
+import std.testing
+import std.time
+
+class FakeKv {
+  pub data: Hash(String, String) = Hash(String, String).new()
+  pub ints: Hash(String, Int) = Hash(String, Int).new()
+  pub closed: Bool = false
+  pub fail_next: Bool = false
+
+  pub fn initialize {
+  }
+}
+
+fn make_fake_store(kv_mu: sync.Mutex(FakeKv)): RedisStore {
+  RedisStore.from_runner(
+    (args: Array(String)): redis.Reply | redis.RedisError {
+      kv_mu.with (kv): redis.Reply | redis.RedisError {
+        if kv.fail_next {
+          kv.fail_next = false
+          return redis.RedisError { msg: "down redis://u:secret@127.0.0.1:6379" }
+        }
+        cmd = args[0]
+        if cmd == "PING" {
+          return redis.Reply.str("PONG")
+        }
+        if cmd == "GET" {
+          if v = kv.data.get(args[1]) {
+            return redis.Reply.str(v)
+          }
+          return redis.Reply.nil_val
+        }
+        if cmd == "SET" {
+          is_nx = args.size >= 6 && args[5] == "NX"
+          if is_nx && kv.data.has(args[1]) {
+            return redis.Reply.nil_val
+          }
+          kv.data[args[1]] = args[2]
+          return redis.Reply.str("OK")
+        }
+        if cmd == "DEL" {
+          kv.data.delete(args[1])
+          return redis.Reply.int_val(1)
+        }
+        if cmd == "INCR" {
+          cur = (kv.ints.get(args[1]) ?? 0) + 1
+          kv.ints[args[1]] = cur
+          return redis.Reply.int_val(cur)
+        }
+        if cmd == "EVAL" {
+          k = args[3]
+          cur = (kv.ints.get(k) ?? 0) + 1
+          kv.ints[k] = cur
+          return redis.Reply.array([redis.Reply.int_val(cur), redis.Reply.int_val(1500)])
+        }
+        redis.RedisError { msg: "unsupported: ${cmd}" }
+      }
+    },
+    prefix: "app:"
+  )
+}
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("parse_rate_limit_reply handles valid and malformed replies", () {
+    hit = parse_rate_limit_reply(redis.Reply.array([redis.Reply.int_val(3), redis.Reply.int_val(1200)]), 5000) else _ { panic("hit") }
+    t.check(hit.count == 3 && hit.reset_in_sec == 2, "valid rate hit")
+
+    if _ = parse_rate_limit_reply(redis.Reply.int_val(1), 5000) {
+      t.check(false, "non-array must fail")
+    } else _ {
+      t.check(true, "non-array rejected")
+    }
+    if _ = parse_rate_limit_reply(redis.Reply.array([redis.Reply.int_val(1)]), 5000) {
+      t.check(false, "short array must fail")
+    } else _ {
+      t.check(true, "short array rejected")
+    }
+    if _ = parse_rate_limit_reply(redis.Reply.array([redis.Reply.str("x"), redis.Reply.int_val(1)]), 5000) {
+      t.check(false, "non-int count must fail")
+    } else _ {
+      t.check(true, "non-int count rejected")
+    }
+    nil
+  })
+
+  t.test("RedisStore ping, cache, session_store, rate_limit_store, geo, close", () {
+    kv_mu = sync.Mutex(FakeKv).new(FakeKv.new())
+    store = make_fake_store(kv_mu)
+
+    t.check((store.ping() ?? "") == "PONG", "ping")
+
+    // Cache
+    c = store.cache()
+    if _ = c.get("alumna:get:6:/posts:1") {
+      t.check(false, "cache miss")
+    } else err {
+      is_nil = if _ = err { false } else { true }
+      t.check(is_nil, "cache miss is nil not error")
+    }
+    c.set("alumna:get:6:/posts:1", "hello".bytes, time.Duration.seconds(30)) else _ { panic("set") }
+    got = c.get("alumna:get:6:/posts:1") else _ { panic("get hit") }
+    t.check(got.to_s() == "hello", "cache hit")
+    t.check(kv_mu.with (kv): Bool { kv.data.has("app:alumna:cache:s:{/posts}:get:1") }, "cache key hash-tagged with s: namespace")
+
+    t.check(!(c.set_nx("alumna:get:6:/posts:1", "dup".bytes, time.Duration.seconds(10)) ?? true), "set_nx existing false")
+    t.check(c.set_nx("other", "v".bytes, time.Duration.seconds(10)) ?? false, "set_nx fresh true")
+    c.delete("other") else _ { panic("del") }
+    t.check((c.incr("alumna:fgen:/posts") ?? 0) == 1, "incr 1")
+    t.check((c.incr("alumna:fgen:/posts") ?? 0) == 2, "incr 2")
+
+    // SessionStore
+    ss = store.session_store(ttl: time.Duration.hours(2))
+    t.check(ss.default_ttl == time.Duration.hours(2), "session default_ttl")
+    ss_fallback = store.session_store(ttl: time.Duration.millis(0))
+    t.check(ss_fallback.default_ttl == time.Duration.hours(24), "non-positive session default_ttl falls back to 24h")
+    (ss.set_fn)("sid1", "{\"u\":\"a\"}", time.Duration.minutes(10)) else _ { panic("ss set") }
+    sv = (ss.get_fn)("sid1") else _ { panic("ss get") }
+    t.check(sv == "{\"u\":\"a\"}", "session hit")
+    (ss.delete_fn)("sid1") else _ { panic("ss del") }
+    if _ = (ss.get_fn)("sid1") {
+      t.check(false, "session should be deleted")
+    } else err {
+      is_nil = if _ = err { false } else { true }
+      t.check(is_nil, "session deleted returns nil")
+    }
+
+    // RateLimitStore
+    rl = store.rate_limit_store()
+    h1 = rl.hit("ip:1", time.Duration.seconds(60)) else _ { panic("rl1") }
+    h2 = rl.hit("ip:1", time.Duration.seconds(60)) else _ { panic("rl2") }
+    t.check(h1.count == 1 && h2.count == 2 && h1.reset_in_sec == 2, "rate limit increments")
+
+    // Error propagation + credential sanitization
+    kv_mu.with (kv) { kv.fail_next = true }
+    if _ = c.get("x") {
+      t.check(false, "cache error must propagate")
+    } else err {
+      if e = err {
+        t.check(e.message() == "down redis://***@127.0.0.1:6379", "error sanitized")
+      } else {
+        t.check(false, "expected StoreError")
+      }
+    }
+
+    // Invalid TTL rejected before calling backend
+    ttl_err = switch c.set("x", "v".bytes, time.Duration.millis(0)) {
+      case StoreError { true }
+      else { false }
+    }
+    t.check(ttl_err, "0 ttl rejected")
+
+    // Geo facade wired
+    _ = store.geo()
+
+    store.close()
+    t.check(true, "close is safe no-op on runner store")
+    nil
+  })
+
+  t.test("connect and from_env error paths", () {
+    if _ = alumna_redis.connect("http://bad") {
+      t.check(false, "bad scheme must fail")
+    } else _ {
+      t.check(true, "connect rejects bad scheme")
+    }
+    if _ = alumna_redis.from_env("ALUMNA_REDIS_NONEXISTENT_ENV_VAR_XYZ") {
+      t.check(false, "missing env must fail")
+    } else _ {
+      t.check(true, "from_env rejects missing env")
+    }
+    if _ = alumna_redis.connect("redis://127.0.0.1:1", timeout_ms: 100) {
+      t.check(false, "unreachable port must fail")
+    } else _ {
+      t.check(true, "unreachable single-node returns StoreError")
+    }
+    if _ = alumna_redis.connect("redis://127.0.0.1:1", cluster: true, timeout_ms: 100) {
+      t.check(false, "unreachable cluster must fail")
+    } else _ {
+      t.check(true, "unreachable cluster returns StoreError")
+    }
+    nil
+  })
+
+  t.finish()
+}

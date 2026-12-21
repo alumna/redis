@@ -1,0 +1,318 @@
+// Pure URL parsing, credential sanitization, TTL conversion, and key
+// formatting (including Cluster-compatible hash-tags for service cache keys).
+
+import alumna.error { StoreError }
+import std.time
+
+pub const max_ttl_ms = 3153600000000 // 100 years in ms
+
+pub struct ParsedUrl {
+  pub host: String
+  pub port: Int
+  pub username: String
+  pub password: String
+  pub db: Int
+}
+
+fn has_control_or_space(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    if b <= 32 || b == 127 {
+      return true
+    }
+  }
+  false
+}
+
+fn parse_nonneg_int(s: String): Int? {
+  if s.size == 0 {
+    return nil
+  }
+  bs = s.bytes
+  n = 0
+  for i in 0..bs.size {
+    b = bs[i]
+    if b < 48 || b > 57 {
+      return nil
+    }
+    d = b - 48
+    if n > 214748364 || (n == 214748364 && d > 7) {
+      return nil
+    }
+    n = n * 10 + d
+  }
+  n
+}
+
+fn find_byte(s: String, ch: Int, from: Int = 0): Int {
+  bs = s.bytes
+  for i in from..bs.size {
+    if bs[i] == ch {
+      return i
+    }
+  }
+  -1
+}
+
+fn rfind_byte(s: String, ch: Int): Int {
+  bs = s.bytes
+  i = bs.size - 1
+  while i >= 0 {
+    if bs[i] == ch {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn find_scheme_sep(s: String, from: Int): Int {
+  bs = s.bytes
+  if bs.size < 3 {
+    return -1
+  }
+  i = from
+  limit = bs.size - 2
+  while i < limit {
+    if bs[i] == 58 && bs[i + 1] == 47 && bs[i + 2] == 47 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// Removes credentials (user:pass@) from every URL inside error text,
+// handling '@' inside passwords and stopping at authority boundaries.
+pub fn sanitize_error(msg: String): String {
+  if !msg.contains("@") || !msg.contains("://") {
+    return msg
+  }
+  bs = msg.bytes
+  buf = Buf.new(bs.size)
+  pos = 0
+  while pos < bs.size {
+    sep = find_scheme_sep(msg, pos)
+    if sep < 0 {
+      buf.push_str(msg[pos..bs.size])
+      break
+    }
+    after = sep + 3
+    // Authority ends at first '/', '?', '#', or whitespace/control byte.
+    auth_end = after
+    while auth_end < bs.size {
+      b = bs[auth_end]
+      if b == 47 || b == 63 || b == 35 || b <= 32 {
+        break
+      }
+      auth_end += 1
+    }
+    // Find last '@' inside [after, auth_end) so '@' in passwords is redacted too.
+    last_at = -1
+    k = auth_end - 1
+    while k >= after {
+      if bs[k] == 64 {
+        last_at = k
+        break
+      }
+      k -= 1
+    }
+    if last_at >= after {
+      buf.push_str(msg[pos..after])
+      buf.push_str("***@")
+      buf.push_str(msg[(last_at + 1)..auth_end])
+    } else {
+      buf.push_str(msg[pos..auth_end])
+    }
+    pos = auth_end
+  }
+  buf.to_s()
+}
+
+pub fn parse_redis_url(url: String): ParsedUrl | StoreError {
+  if url.size == 0 {
+    return StoreError { msg: "redis url cannot be empty" }
+  }
+  if has_control_or_space(url) {
+    return StoreError { msg: "redis url contains invalid whitespace or control character" }
+  }
+  if find_byte(url, 63) >= 0 || find_byte(url, 35) >= 0 {
+    return StoreError { msg: "redis url must not contain query or fragment" }
+  }
+  if url.starts_with("rediss://") {
+    return StoreError { msg: "rediss:// TLS URLs are not supported by the current TCP-only libvalkey build" }
+  }
+  if !url.starts_with("redis://") {
+    return StoreError { msg: "redis url must start with redis://" }
+  }
+  rest = url[8..url.size]
+  if rest.size == 0 {
+    return StoreError { msg: "redis url missing host" }
+  }
+
+  // Split path (/db)
+  slash = find_byte(rest, 47)
+  authority = if slash >= 0 { rest[0..slash] } else { rest }
+  path = if slash >= 0 { rest[(slash + 1)..rest.size] } else { "" }
+
+  db = 0
+  if path.size > 0 {
+    parsed_db = parse_nonneg_int(path) ?? return StoreError { msg: "redis url has invalid database index" }
+    db = parsed_db
+  }
+
+  // Split optional userinfo@hostport (last '@' so password can contain '@')
+  username = ""
+  password = ""
+  hostport = authority
+  at = rfind_byte(authority, 64)
+  if at >= 0 {
+    userinfo = authority[0..at]
+    hostport = authority[(at + 1)..authority.size]
+    colon = find_byte(userinfo, 58)
+    if colon >= 0 {
+      username = userinfo[0..colon]
+      password = userinfo[(colon + 1)..userinfo.size]
+    } else {
+      password = userinfo
+    }
+  }
+
+  if hostport.size == 0 {
+    return StoreError { msg: "redis url missing host" }
+  }
+
+  host = ""
+  port = 6379
+  if hostport.starts_with("[") {
+    close_b = find_byte(hostport, 93) // ']'
+    if close_b <= 1 {
+      return StoreError { msg: "redis url has invalid IPv6 host" }
+    }
+    host = hostport[1..close_b]
+    tail = hostport[(close_b + 1)..hostport.size]
+    if tail.size > 0 {
+      if !tail.starts_with(":") {
+        return StoreError { msg: "redis url has invalid port after IPv6 host" }
+      }
+      p = parse_nonneg_int(tail[1..tail.size]) ?? return StoreError { msg: "redis url has invalid port" }
+      if p <= 0 || p > 65535 {
+        return StoreError { msg: "redis url port out of range (1..65535)" }
+      }
+      port = p
+    }
+  } else {
+    colon = rfind_byte(hostport, 58)
+    if colon >= 0 {
+      host = hostport[0..colon]
+      if find_byte(host, 58) >= 0 {
+        return StoreError { msg: "redis url has unbracketed colon in host" }
+      }
+      p = parse_nonneg_int(hostport[(colon + 1)..hostport.size]) ?? return StoreError { msg: "redis url has invalid port" }
+      if p <= 0 || p > 65535 {
+        return StoreError { msg: "redis url port out of range (1..65535)" }
+      }
+      port = p
+    } else {
+      host = hostport
+    }
+  }
+
+  if host.size == 0 {
+    return StoreError { msg: "redis url missing host" }
+  }
+
+  ParsedUrl {
+    host: host,
+    port: port,
+    username: username,
+    password: password,
+    db: db,
+  }
+}
+
+// Converts a positive Duration to whole milliseconds for Redis PX (overflow-free).
+// Positive sub-millisecond durations round up to 1 ms; > 100 years clamps.
+pub fn duration_to_px(d: time.Duration): Int | StoreError {
+  ns = d.ns
+  if ns <= 0 {
+    return StoreError { msg: "ttl must be > 0" }
+  }
+  ms = (ns - 1) / 1000000 + 1
+  if ms > max_ttl_ms {
+    return max_ttl_ms
+  }
+  ms
+}
+
+// Converts remaining PTTL milliseconds to ceiling whole seconds (>= 1, overflow-free).
+// PTTL == 0 (< 1 ms remaining) returns 1 s; only negative PTTL uses fallback_ms.
+pub fn pttl_to_reset_sec(pttl_ms: Int, fallback_ms: Int): Int {
+  if pttl_ms == 0 {
+    return 1
+  }
+  eff = if pttl_ms > 0 { pttl_ms } else { fallback_ms }
+  if eff <= 0 {
+    return 1
+  }
+  (eff - 1) / 1000 + 1
+}
+
+pub fn format_prefixed_key(global_prefix: String, port_prefix: String, key: String): String {
+  if global_prefix.size == 0 && port_prefix.size == 0 {
+    return key
+  }
+  "${global_prefix}${port_prefix}${key}"
+}
+
+// Extracts length-prefixed `<len>:<svc>:<tail>` emitted by Alumna's cache rule.
+fn split_len_prefixed(rest: String): Array(String)? {
+  sep = find_byte(rest, 58)
+  if sep <= 0 {
+    return nil
+  }
+  len = parse_nonneg_int(rest[0..sep]) ?? return nil
+  start = sep + 1
+  if len <= 0 || start + len >= rest.size {
+    return nil
+  }
+  if rest.bytes[start + len] != 58 {
+    return nil
+  }
+  svc = rest[start..(start + len)]
+  tail = rest[(start + len + 1)..rest.size]
+  [svc, tail]
+}
+
+// Formats a Cache key with Cluster-compatible {service_path} hash-tags and
+// disjoint namespace discriminators (`s:` for Alumna service keys, `k:` for
+// direct user keys) so user keys cannot collide with rewritten service keys:
+//   alumna:get:6:/posts:12        -> <prefix><cache_prefix>s:{/posts}:get:12
+//   alumna:fgen:/posts            -> <prefix><cache_prefix>s:{/posts}:fgen
+//   alumna:find:3:6:/posts:abc    -> <prefix><cache_prefix>s:{/posts}:find:3:abc
+//   custom:key                    -> <prefix><cache_prefix>k:custom:key
+pub fn format_cache_key(global_prefix: String, cache_prefix: String, key: String): String {
+  if key.starts_with("alumna:get:") {
+    if parts = split_len_prefixed(key[11..key.size]) {
+      return "${global_prefix}${cache_prefix}s:{${parts[0]}}:get:${parts[1]}"
+    }
+  }
+  if key.starts_with("alumna:fgen:") {
+    svc = key[12..key.size]
+    if svc.size > 0 {
+      return "${global_prefix}${cache_prefix}s:{${svc}}:fgen"
+    }
+  }
+  if key.starts_with("alumna:find:") {
+    rest = key[12..key.size]
+    sep1 = find_byte(rest, 58)
+    if sep1 > 0 {
+      gen = rest[0..sep1]
+      if parts = split_len_prefixed(rest[(sep1 + 1)..rest.size]) {
+        return "${global_prefix}${cache_prefix}s:{${parts[0]}}:find:${gen}:${parts[1]}"
+      }
+    }
+  }
+  "${global_prefix}${cache_prefix}k:${key}"
+}

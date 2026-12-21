@@ -1,0 +1,52 @@
+// Single-import facade for Alumna Redis stores (Cache, SessionStore,
+// RateLimitStore, and GeoStore).
+
+pub import alumna_redis.keys
+pub import alumna_redis.geo
+pub import alumna_redis.store
+
+import alumna.error { StoreError }
+
+pub fn connect(
+  url: String = "redis://127.0.0.1:6379/0",
+  prefix: String = "",
+  cache_prefix: String = "alumna:cache:",
+  session_prefix: String = "alumna:sid:",
+  rate_limit_prefix: String = "alumna:rl:",
+  cluster: Bool = false,
+  pool_size: Int = 8,
+  timeout_ms: Int = 5000
+): RedisStore | StoreError {
+  RedisStore.connect(
+    url,
+    prefix: prefix,
+    cache_prefix: cache_prefix,
+    session_prefix: session_prefix,
+    rate_limit_prefix: rate_limit_prefix,
+    cluster: cluster,
+    pool_size: pool_size,
+    timeout_ms: timeout_ms
+  )
+}
+
+pub fn from_env(
+  var_name: String = "REDIS_URL",
+  prefix: String = "",
+  cache_prefix: String = "alumna:cache:",
+  session_prefix: String = "alumna:sid:",
+  rate_limit_prefix: String = "alumna:rl:",
+  cluster: Bool = false,
+  pool_size: Int = 8,
+  timeout_ms: Int = 5000
+): RedisStore | StoreError {
+  RedisStore.from_env(
+    var_name: var_name,
+    prefix: prefix,
+    cache_prefix: cache_prefix,
+    session_prefix: session_prefix,
+    rate_limit_prefix: rate_limit_prefix,
+    cluster: cluster,
+    pool_size: pool_size,
+    timeout_ms: timeout_ms
+  )
+}

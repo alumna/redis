@@ -1,0 +1,101 @@
+// Top-down API / E2E tests for alumna_redis against live Docker Redis 7,
+// mounted directly on an Alumna Backend App (Cache, SessionStore, RateLimitStore, GeoStore).
+
+import alumna { App, AppClient, Schema, ServiceConfig, Session, dig_str }
+import alumna_redis
+import alumna_redis.geo { GeoMember }
+import std.process
+import std.testing
+import std.time
+
+fn main {
+  t = std.testing.Test.new()
+  url = process.env("REDIS_URL") ?? "redis://127.0.0.1:6398/0"
+
+  t.test("full Alumna App HTTP CRUD + Cache + Session + RateLimit + Geo against live Redis", () {
+    store = alumna_redis.connect(url, prefix: "alumna_api_test:") else e {
+      panic("connect failed: ${e.message()}")
+    }
+    defer store.close()
+
+    t.check((store.ping() ?? "") == "PONG", "live ping")
+
+    // Mount Alumna App with Redis Cache, SessionStore, and RateLimitStore
+    sessions = Session.new(store: store.session_store(ttl: time.Duration.minutes(5)), secure: false)
+    post_schema = Schema.new().str("title", min_length: 1)
+    cache_port = store.cache()
+
+    app = App.new()
+      .session(sessions, required: false)
+      .rate_limit(5, window: time.Duration.seconds(30), store: store.rate_limit_store())
+      .memory("/posts", schema: post_schema, setup: (s: ServiceConfig) {
+        _ = s.cache(cache_port, ttl: time.Duration.seconds(30))
+      })
+
+    compiled = app.compile() else e { panic("compile: ${e.message()}") }
+    client = AppClient.new(compiled)
+
+    // 1. Create -> Get (populates Redis cache) -> Get (hits Redis cache) -> Find -> Patch
+    r_create = client.post("/posts", ["title": "hello"])
+    t.check(r_create.status() == 201, "POST /posts 201")
+    rec = r_create.json_record() else _ { panic("json_record") }
+    id = dig_str(rec, "id") ?? ""
+    t.check(id.size > 0, "created id present")
+
+    r_get1 = client.get("/posts/${id}")
+    t.check(r_get1.status() == 200 && r_get1.body_text().contains("hello"), "GET /posts/:id miss->fill 200")
+
+    r_get2 = client.get("/posts/${id}")
+    t.check(r_get2.status() == 200 && r_get2.body_text().contains("hello"), "GET /posts/:id cache hit 200")
+
+    r_find1 = client.get("/posts")
+    t.check(r_find1.status() == 200 && r_find1.body_text().contains("hello"), "GET /posts find cache fill 200")
+
+    r_patch = client.patch("/posts/${id}", ["title": "updated"])
+    t.check(r_patch.status() == 200 && r_patch.body_text().contains("updated"), "PATCH /posts/:id 200")
+
+    // 6th request exceeds rate limit (limit: 5) -> 429 Too Many Requests
+    r_limited = client.get("/posts/${id}")
+    t.check(r_limited.status() == 429, "6th request rate-limited 429 via Redis Lua script")
+
+    // 2. Direct Cache, SessionStore, RateLimitStore live checks (Pool fast paths)
+    cache = store.cache()
+    cache.set("direct:k", "val".bytes, time.Duration.seconds(10)) else _ { panic("cache set") }
+    got = cache.get("direct:k") else _ { panic("cache get") }
+    t.check(got.to_s() == "val", "direct cache get/set")
+    t.check(!(cache.set_nx("direct:k", "other".bytes, time.Duration.seconds(10)) ?? true), "direct set_nx existing false")
+    t.check(cache.set_nx("direct:nx", "first".bytes, time.Duration.seconds(10)) ?? false, "direct set_nx new true")
+    t.check((cache.incr("direct:cnt") ?? 0) >= 1, "direct incr")
+    cache.delete("direct:k") else _ { panic("cache del") }
+    cache.delete("direct:nx") else _ { panic("cache del nx") }
+    cache.delete("direct:cnt") else _ { panic("cache del cnt") }
+
+    ss = store.session_store(ttl: time.Duration.seconds(30))
+    (ss.set_fn)("live_sid", "{\"user\":\"paulo\"}", time.Duration.seconds(30)) else _ { panic("ss set") }
+    sv = (ss.get_fn)("live_sid") else _ { panic("ss get") }
+    t.check(sv == "{\"user\":\"paulo\"}", "live session set/get")
+    (ss.delete_fn)("live_sid") else _ { panic("ss del") }
+
+    // 3. GeoStore live checks
+    geo = store.geo()
+    _ = geo.remove("cities", ["sp", "rj"])
+    added = geo.add("cities", [
+      GeoMember { longitude: "-46.6333", latitude: "-23.5505", member: "sp" },
+      GeoMember { longitude: "-43.1729", latitude: "-22.9068", member: "rj" }
+    ]) else _ { panic("geo add") }
+    t.check(added == 2, "geo add 2 cities")
+    pts = geo.pos("cities", ["sp", "missing"]) else _ { panic("geo pos") }
+    t.check(pts.size == 2, "geo pos 2 entries")
+    dist = geo.dist("cities", "sp", "rj", unit: :km) else _ { panic("geo dist") }
+    t.check(dist.size > 0, "geo dist sp->rj km")
+    hashes = geo.hash("cities", ["sp"]) else _ { panic("geo hash") }
+    t.check(hashes.size == 1, "geo hash 1 entry")
+    hits = geo.search("cities", from_member: "sp", radius: "500", unit: :km, sort: :asc, with_dist: true, with_coord: true) else _ { panic("geo search") }
+    t.check(hits.size == 2 && hits[0].member == "sp" && hits[1].member == "rj", "geo search finds sp + rj")
+    rem = geo.remove("cities", ["sp", "rj"]) else _ { panic("geo remove") }
+    t.check(rem == 2, "geo remove 2")
+    nil
+  })
+
+  t.finish()
+}

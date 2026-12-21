@@ -1,0 +1,14 @@
+[package]
+name = "alumna_redis"
+version = "0.1.0"
+
+[dependencies]
+alumna = { git = "https://github.com/avant-lang/backend.git", rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9" }
+redis = { git = "https://github.com/avant-lang/redis.git", rev = "79ad9012524d465b0f9b70fcb47da5f2b83fa7e1" }
+
+[link]
+redis = "source"
+
+[coverage]
+include = ["."]
+exclude = ["tests", "bench", "deps"]
