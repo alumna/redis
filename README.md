@@ -61,7 +61,7 @@ alumna_redis = { git = "https://github.com/alumna/redis.git", rev = "master" }
 redis = "source"
 ```
 
-Then run `avant fetch`. Requires Avant `>= v0.85.0`.
+Then run `avant fetch`. Requires Avant `>= v0.86.0`.
 
 ## Connection & Key Prefixes
 
