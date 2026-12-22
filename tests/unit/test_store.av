@@ -107,7 +107,7 @@ fn main {
     }
     c.set("alumna:get:6:/posts:1", "hello".bytes, time.Duration.seconds(30)) else _ { panic("set") }
     got = c.get("alumna:get:6:/posts:1") else _ { panic("get hit") }
-    t.check(got.to_s() == "hello", "cache hit")
+    t.check((got ?? "".bytes).to_s() == "hello", "cache hit")
     t.check(kv_mu.with (kv): Bool { kv.data.has("app:alumna:cache:s:{/posts}:get:1") }, "cache key hash-tagged with s: namespace")
 
     t.check(!(c.set_nx("alumna:get:6:/posts:1", "dup".bytes, time.Duration.seconds(10)) ?? true), "set_nx existing false")
@@ -123,7 +123,7 @@ fn main {
     t.check(ss_fallback.default_ttl == time.Duration.hours(24), "non-positive session default_ttl falls back to 24h")
     (ss.set_fn)("sid1", "{\"u\":\"a\"}", time.Duration.minutes(10)) else _ { panic("ss set") }
     sv = (ss.get_fn)("sid1") else _ { panic("ss get") }
-    t.check(sv == "{\"u\":\"a\"}", "session hit")
+    t.check((sv ?? "") == "{\"u\":\"a\"}", "session hit")
     (ss.delete_fn)("sid1") else _ { panic("ss del") }
     if _ = (ss.get_fn)("sid1") {
       t.check(false, "session should be deleted")
@@ -185,6 +185,11 @@ fn main {
       t.check(false, "unreachable cluster must fail")
     } else _ {
       t.check(true, "unreachable cluster returns StoreError")
+    }
+    if _ = alumna_redis.connect("redis://127.0.0.1:7000/2", cluster: true, timeout_ms: 100) {
+      t.check(false, "cluster with non-zero db must fail")
+    } else e {
+      t.check(e.message().contains("database 0"), "cluster rejects non-zero db")
     }
     nil
   })

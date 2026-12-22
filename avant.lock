@@ -3,10 +3,10 @@ version = 1
 
 [[package]]
 name = "alumna"
-source = "git+https://github.com/avant-lang/backend.git#94d58fba84bee9a8099e90994f7faff649f2c7f9"
-rev = "94d58fba84bee9a8099e90994f7faff649f2c7f9"
+source = "git+https://github.com/avant-lang/backend.git#35f64fc35427e658ce786732ade9782f0079c04f"
+rev = "35f64fc35427e658ce786732ade9782f0079c04f"
 
 [[package]]
 name = "redis"
-source = "git+https://github.com/avant-lang/redis.git#79ad9012524d465b0f9b70fcb47da5f2b83fa7e1"
-rev = "79ad9012524d465b0f9b70fcb47da5f2b83fa7e1"
+source = "git+https://github.com/avant-lang/redis.git#22eaa67cb05de6ba19270af921643a9180c1e017"
+rev = "22eaa67cb05de6ba19270af921643a9180c1e017"

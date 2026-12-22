@@ -164,7 +164,7 @@ fn main {
     t.check((g.pos("cities", []) ?? []).size == 0, "empty pos")
     t.check((g.pos("cities", ["sp"]) ?? []).size == 1, "pos returns 1")
     d_hit = g.dist("cities", "sp", "rj", unit: :km) else _ { panic("dist hit") }
-    t.check(d_hit == "12.5", "dist hit")
+    t.check((d_hit ?? "") == "12.5", "dist hit")
     if _ = g.dist("cities", "missing", "rj") {
       t.check(false, "dist miss should be nil")
     } else err {

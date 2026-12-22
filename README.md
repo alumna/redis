@@ -85,7 +85,7 @@ store = alumna_redis.from_env("REDIS_URL", prefix: "shop:")
 | Rate limit | `alumna:rl:` | none (single key per limiter key) |
 | Geo | global `prefix` only | none |
 
-Note: `cluster: true` is reserved in `connect(...)` and currently returns `StoreError` until `avant-redis` promotes `ClusterClient` to a thread-safe `const class`.
+Passing `cluster: true` to `connect(...)` uses `avant-redis`'s thread-safe `const class ClusterClient`, and Alumna service cache keys are parsed via `alumna.parse_cache_key` and hash-tagged (`{service_path}`) so single-node and Cluster deployments behave identically.
 
 ## Cache, Sessions & Rate Limiting
 

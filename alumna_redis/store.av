@@ -36,6 +36,7 @@ pub fn parse_rate_limit_reply(reply: redis.Reply, window_ms: Int): RateHit | Sto
 
 pub const class RedisStore {
   pool: redis.Pool?
+  cluster_client: redis.ClusterClient?
   exec_fn: fn(Array(String)): redis.Reply | redis.RedisError
   pub get prefix: String
   pub get cache_prefix: String
@@ -44,6 +45,7 @@ pub const class RedisStore {
 
   pub fn initialize(
     self.pool,
+    self.cluster_client,
     self.exec_fn,
     self.prefix,
     self.cache_prefix,
@@ -64,7 +66,30 @@ pub const class RedisStore {
   ): RedisStore | StoreError {
     parsed = parse_redis_url(url)?
     if cluster {
-      return StoreError { msg: "cluster mode requires a thread-safe const class ClusterPool in avant-redis" }
+      if parsed.db != 0 {
+        return StoreError { msg: "redis cluster mode only supports database 0" }
+      }
+      seed = "${parsed.host}:${parsed.port}"
+      cc = redis.connect_cluster(
+        seed,
+        timeout_ms: timeout_ms,
+        username: parsed.username,
+        password: parsed.password
+      ) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      exec_c = (args: Array(String)): redis.Reply | redis.RedisError {
+        cc.command(args)
+      }
+      return RedisStore.new(
+        nil,
+        cc,
+        exec_c,
+        prefix,
+        cache_prefix,
+        session_prefix,
+        rate_limit_prefix
+      )
     }
 
     p = redis.connect_pool(
@@ -83,6 +108,7 @@ pub const class RedisStore {
     }
     RedisStore.new(
       p,
+      nil,
       exec_f,
       prefix,
       cache_prefix,
@@ -126,6 +152,7 @@ pub const class RedisStore {
     rate_limit_prefix: String = "alumna:rl:"
   ): RedisStore {
     RedisStore.new(
+      nil,
       nil,
       exec_fn,
       prefix,
@@ -189,6 +216,9 @@ pub const class RedisStore {
   pub fn close {
     if p = self.pool {
       p.close()
+    }
+    if cc = self.cluster_client {
+      cc.close()
     }
   }
 

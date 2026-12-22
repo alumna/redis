@@ -62,7 +62,7 @@ fn main {
     cache = store.cache()
     cache.set("direct:k", "val".bytes, time.Duration.seconds(10)) else _ { panic("cache set") }
     got = cache.get("direct:k") else _ { panic("cache get") }
-    t.check(got.to_s() == "val", "direct cache get/set")
+    t.check((got ?? "".bytes).to_s() == "val", "direct cache get/set")
     t.check(!(cache.set_nx("direct:k", "other".bytes, time.Duration.seconds(10)) ?? true), "direct set_nx existing false")
     t.check(cache.set_nx("direct:nx", "first".bytes, time.Duration.seconds(10)) ?? false, "direct set_nx new true")
     t.check((cache.incr("direct:cnt") ?? 0) >= 1, "direct incr")
@@ -73,7 +73,7 @@ fn main {
     ss = store.session_store(ttl: time.Duration.seconds(30))
     (ss.set_fn)("live_sid", "{\"user\":\"paulo\"}", time.Duration.seconds(30)) else _ { panic("ss set") }
     sv = (ss.get_fn)("live_sid") else _ { panic("ss get") }
-    t.check(sv == "{\"user\":\"paulo\"}", "live session set/get")
+    t.check((sv ?? "") == "{\"user\":\"paulo\"}", "live session set/get")
     (ss.delete_fn)("live_sid") else _ { panic("ss del") }
 
     // 3. GeoStore live checks
@@ -87,7 +87,7 @@ fn main {
     pts = geo.pos("cities", ["sp", "missing"]) else _ { panic("geo pos") }
     t.check(pts.size == 2, "geo pos 2 entries")
     dist = geo.dist("cities", "sp", "rj", unit: :km) else _ { panic("geo dist") }
-    t.check(dist.size > 0, "geo dist sp->rj km")
+    t.check((dist ?? "").size > 0, "geo dist sp->rj km")
     hashes = geo.hash("cities", ["sp"]) else _ { panic("geo hash") }
     t.check(hashes.size == 1, "geo hash 1 entry")
     hits = geo.search("cities", from_member: "sp", radius: "500", unit: :km, sort: :asc, with_dist: true, with_coord: true) else _ { panic("geo search") }
