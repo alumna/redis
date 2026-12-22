@@ -76,7 +76,40 @@ fn main {
     t.check((sv ?? "") == "{\"user\":\"paulo\"}", "live session set/get")
     (ss.delete_fn)("live_sid") else _ { panic("ss del") }
 
-    // 3. GeoStore live checks
+    // 3. Binary MessagePack + adaptive LZ4 cache over live Redis (zero-copy Bytes)
+    mp_schema = Schema.new().str("title", min_length: 1).str("body", min_length: 1).int("views")
+    mp_app = App.new()
+      .memory("/articles", schema: mp_schema, setup: (s: ServiceConfig) {
+        _ = s.cache(cache_port, ttl: time.Duration.seconds(30), format: :msgpack, compress_above: 256)
+      })
+    mp_compiled = mp_app.compile() else e { panic("mp compile: ${e.message()}") }
+    mp_client = AppClient.new(mp_compiled)
+    long_body = "Alumna binary MessagePack + LZ4 payload over Redis. ".repeat(12)
+    r_mp_c = mp_client.post("/articles", ["title": "Binary", "body": long_body, "views": 77])
+    t.check(r_mp_c.status() == 201, "POST /articles (msgpack+lz4) 201")
+    mp_rec = r_mp_c.json_record() else _ { panic("mp json_record") }
+    mp_id = dig_str(mp_rec, "id") ?? ""
+    r_mp_g = mp_client.get("/articles/${mp_id}")
+    t.check(r_mp_g.status() == 200 && r_mp_g.body_text().contains("Alumna binary"), "GET /articles/:id (msgpack+lz4 hit) 200")
+    r_mp_f1 = mp_client.get("/articles")
+    r_mp_f2 = mp_client.get("/articles")
+    t.check(r_mp_f1.status() == 200 && r_mp_f2.status() == 200 && r_mp_f2.body_text().contains("Alumna binary"), "GET /articles (msgpack+lz4 find hit) 200")
+
+    // Raw binary with embedded NUL & non-UTF-8 bytes via Cache port
+    bin_buf = Buf.new(6)
+    bin_buf.push_byte(0)
+    bin_buf.push_byte(255)
+    bin_buf.push_byte(128)
+    bin_buf.push_byte(0)
+    bin_buf.push_byte(1)
+    bin_buf.push_byte(254)
+    bin_val = bin_buf.to_bytes()
+    cache.set("direct:bin", bin_val, time.Duration.seconds(10)) else _ { panic("cache set bin") }
+    got_bin = cache.get("direct:bin") else _ { panic("cache get bin") }
+    t.check((got_bin ?? "".bytes) == bin_val, "zero-copy Bytes roundtrips embedded NUL and non-UTF-8 bytes")
+    cache.delete("direct:bin") else _ { panic("cache del bin") }
+
+    // 4. GeoStore live checks
     geo = store.geo()
     _ = geo.remove("cities", ["sp", "rj"])
     added = geo.add("cities", [

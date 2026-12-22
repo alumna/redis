@@ -222,30 +222,86 @@ pub const class RedisStore {
     }
   }
 
+  fn get_bytes(full_key: String): Bytes? | StoreError {
+    if p = self.pool {
+      if bs = p.get_bytes(full_key) {
+        return bs
+      } else err {
+        if e = err {
+          return StoreError { msg: sanitize_error(e.message()) }
+        }
+        return nil
+      }
+    }
+    if cc = self.cluster_client {
+      if bs = cc.get_bytes(full_key) {
+        return bs
+      } else err {
+        if e = err {
+          return StoreError { msg: sanitize_error(e.message()) }
+        }
+        return nil
+      }
+    }
+    reply = self.exec_cmd(["GET", full_key])?
+    if reply.is_nil() {
+      return nil
+    }
+    if s = reply.as_string() {
+      return s.bytes
+    }
+    nil
+  }
+
+  fn set_px_bytes(full_key: String, value: Bytes, px: Int): Void | StoreError {
+    if p = self.pool {
+      p.set_px_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    if cc = self.cluster_client {
+      cc.set_px_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    _ = self.exec_cmd(["SET", full_key, value.to_s(), "PX", px.to_s()])?
+  }
+
+  fn set_px_nx_bytes(full_key: String, value: Bytes, px: Int): Bool | StoreError {
+    if p = self.pool {
+      ok = p.set_px_nx_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return ok
+    }
+    if cc = self.cluster_client {
+      ok = cc.set_px_nx_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return ok
+    }
+    reply = self.exec_cmd(["SET", full_key, value.to_s(), "PX", px.to_s(), "NX"])?
+    !reply.is_nil()
+  }
+
   pub fn cache: Cache {
     store = self
     Cache.new(
       (key: String): Bytes? | StoreError {
         full = format_cache_key(store.prefix, store.cache_prefix, key)
-        if s = store.get_str(full) {
-          s.bytes
-        } else err {
-          if e = err {
-            return e
-          }
-          nil
-        }
+        store.get_bytes(full)
       },
       (key: String, value: Bytes, ttl: time.Duration): Void | StoreError {
         px = duration_to_px(ttl)?
         full = format_cache_key(store.prefix, store.cache_prefix, key)
-        _ = store.exec_cmd(["SET", full, value.to_s(), "PX", px.to_s()])?
+        store.set_px_bytes(full, value, px)
       },
       (key: String, value: Bytes, ttl: time.Duration): Bool | StoreError {
         px = duration_to_px(ttl)?
         full = format_cache_key(store.prefix, store.cache_prefix, key)
-        reply = store.exec_cmd(["SET", full, value.to_s(), "PX", px.to_s(), "NX"])?
-        !reply.is_nil()
+        store.set_px_nx_bytes(full, value, px)
       },
       (key: String): Void | StoreError {
         full = format_cache_key(store.prefix, store.cache_prefix, key)

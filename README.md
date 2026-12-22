@@ -89,7 +89,7 @@ Passing `cluster: true` to `connect(...)` uses `avant-redis`'s thread-safe `cons
 
 ## Cache, Sessions & Rate Limiting
 
-- **`store.cache()`** implements `alumna.Cache` (`get`, `set`, `set_nx`, `delete`, `incr`). Positive sub-millisecond TTLs round up to `1 ms`; TTLs `<= 0` return `StoreError`; TTLs above 100 years clamp safely. `get`, `delete`, and `incr` use `redis.Pool`'s zero-array-allocation fast paths.
+- **`store.cache()`** implements `alumna.Cache` (`get`, `set`, `set_nx`, `delete`, `incr`). Positive sub-millisecond TTLs round up to `1 ms`; TTLs `<= 0` return `StoreError`; TTLs above 100 years clamp safely. `get`, `set`, `set_nx`, `delete`, and `incr` use `redis.Pool` / `redis.ClusterClient` zero-copy `Bytes` fast paths with no intermediate string conversion, so binary `format: :msgpack` and adaptive LZ4 (`compress_above: 256`) cache payloads stay zero-copy end-to-end.
 - **`store.session_store(ttl:)`** implements `alumna.SessionStore` with absolute `PX` expiry per `set`.
 - **`store.rate_limit_store()`** executes an atomic Lua `INCR` + `PEXPIRE` / `PTTL` script in a single round-trip, returning `RateHit { count, reset_in_sec }`.
 
@@ -123,6 +123,14 @@ Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) wit
 | Single-thread `Cache` `SET+GET` (with `{path}` hash-tag) | 10,691 | **0.99×** |
 | Single-thread `RateLimitStore.hit` (atomic Lua) | 8,986 | — |
 | 8-thread concurrent `Cache` `SET+GET` (`pool_size: 16`) | 37,130 | **0.98×** |
+
+**Cache format comparison (`:json` vs `:msgpack` vs `:msgpack` + adaptive LZ4)** — measured with `bench/bench_cache_formats.av` (1,000 cached `:get` records + 200 cached 50-record `:find` pages = 1,201 keys, median of 3 rounds against live Docker `redis:7-alpine`):
+
+| Cache Format | `:get` Hit (ops/s) | `:find` 50-Rec Hit (ops/s) | `:find` Key Size (`STRLEN`) | Redis Dataset Delta (1,201 keys) | Client Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `:json` (default) | 9,289 | 1,983 | 15,981 B | 3.65 MiB (1.00×) | 9.95 MiB |
+| `:msgpack` (`compress_above: 0`) | 9,205 | **2,456 (+23.9%)** | 14,123 B (-11.6%) | 3.21 MiB (-12.0%) | 9.77 MiB |
+| `:msgpack` + LZ4 (`compress_above: 256`) | 8,537 | **2,512 (+26.7%)** | **1,885 B (-88.2%)** | **0.87 MiB (-76.2%, 4.20× less RAM)** | 10.36 MiB |
 
 ## Testing and CI
 

@@ -3,8 +3,8 @@ name = "alumna_redis"
 version = "0.1.0"
 
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "35f64fc35427e658ce786732ade9782f0079c04f" }
-redis = { git = "https://github.com/avant-lang/redis.git", rev = "22eaa67cb05de6ba19270af921643a9180c1e017" }
+alumna = { git = "https://github.com/avant-lang/backend.git", rev = "e3ed6bd23a769e5e74488c408c989730a51a4b82" }
+redis = { git = "https://github.com/avant-lang/redis.git", rev = "b43d27d497d3d3472c1c1ff33b402e5cb496e2a7" }
 
 [link]
 redis = "source"
