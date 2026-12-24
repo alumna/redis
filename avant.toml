@@ -4,7 +4,7 @@ version = "0.4.0"
 
 [dependencies]
 alumna = { git = "https://github.com/alumna/backend.git", rev = "49833ed1801e69cb98bd9b991a0d628002758e1d" }
-redis = { git = "https://github.com/avant-lang/redis.git", rev = "fd6a807989433f9669ec90282d8ea81b6f290a8e" }
+redis = { git = "https://github.com/avant-lang/redis.git", rev = "b954795c6a3646e9aae118510d0548101635dbcc" }
 
 [link]
 redis = "source"
