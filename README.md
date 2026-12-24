@@ -1,6 +1,6 @@
 # Alumna Redis
 
-Redis stores for the [Alumna Backend](https://github.com/avant-lang/backend) framework in Avant, backed by the thread-safe `redis.Pool` from [avant-lang/redis](https://github.com/avant-lang/redis).
+Redis stores for the [Alumna Backend](https://github.com/alumna/backend) framework in Avant, backed by the thread-safe `redis.Pool` from [avant-lang/redis](https://github.com/avant-lang/redis).
 
 `RedisStore` is a single process-wide `const class` that plugs directly into Alumna's ports:
 
@@ -54,7 +54,7 @@ Add `alumna_redis` to your `avant.toml` and opt into linking `redis`'s vendored 
 
 ```toml
 [dependencies]
-alumna = { git = "https://github.com/avant-lang/backend.git", rev = "master" }
+alumna = { git = "https://github.com/alumna/backend.git", rev = "master" }
 alumna_redis = { git = "https://github.com/alumna/redis.git", rev = "master" }
 
 [link]
