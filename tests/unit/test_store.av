@@ -35,6 +35,9 @@ fn make_fake_store(kv_mu: sync.Mutex(FakeKv)): RedisStore {
           return redis.Reply.str("PONG")
         }
         if cmd == "GET" {
+          if args[1].contains("int_reply") {
+            return redis.Reply.int_val(42)
+          }
           if v = kv.data.get(args[1]) {
             return redis.Reply.str(v)
           }
@@ -120,6 +123,11 @@ fn main {
     } else err {
       is_nil = if _ = err { false } else { true }
       t.check(is_nil, "cache miss is nil not error")
+    }
+    if _ = c.get("int_reply") {
+      t.check(false, "non-string GET reply should return nil")
+    } else err {
+      t.check(err.is_nil(), "non-string GET reply returns nil")
     }
     c.set("alumna:get:6:/posts:1", "hello".bytes, time.Duration.seconds(30)) else _ { panic("set") }
     got = c.get("alumna:get:6:/posts:1") else _ { panic("get hit") }
@@ -347,6 +355,118 @@ fn main {
       s.close()
     } else {
       t.check(false, "mock RESP server failed to bind")
+    }
+    stop_ch.send(1)
+    _ = srv.join()
+    nil
+  })
+
+  t.test("ClusterClient fast paths against in-process mock RESP cluster server", () {
+    port_ch = sync.Channel(Int).new(1)
+    stop_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if listener = net.TcpListener.listen("127.0.0.1", 0) {
+        p = listener.port()
+        port_ch.send(p)
+        slots_resp = "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:${p}\r\n".bytes
+        conns: Array(net.TcpConn) = []
+        while stop_ch.try_recv().is_nil() {
+          if nc = listener.accept(5) {
+            _ = nc.set_read_timeout(5)
+            conns.push(nc)
+          } else _ {
+          }
+          alive: Array(net.TcpConn) = []
+          for conn in conns {
+            keep = true
+            if chunk = conn.read(4096) {
+              if chunk.size == 0 {
+                conn.close()
+                keep = false
+              } else {
+                req = chunk.to_s()
+                if req.contains("SLOTS") || req.contains("slots") {
+                  _ = conn.write(slots_resp)
+                } else if req.contains("ERRKEY") {
+                  _ = conn.write("-ERR cluster fail redis://u:pw@127.0.0.1:7000\r\n".bytes)
+                } else if req.contains("PING") {
+                  _ = conn.write("+PONG\r\n".bytes)
+                } else if req.contains("GET") {
+                  if req.contains("miss") {
+                    _ = conn.write("$-1\r\n".bytes)
+                  } else {
+                    _ = conn.write("$5\r\nhello\r\n".bytes)
+                  }
+                } else if req.contains("DEL") {
+                  _ = conn.write(":1\r\n".bytes)
+                } else if req.contains("INCR") {
+                  _ = conn.write(":7\r\n".bytes)
+                } else if req.contains("SET") {
+                  if req.contains("NX") && req.contains("exists") {
+                    _ = conn.write("$-1\r\n".bytes)
+                  } else {
+                    _ = conn.write("+OK\r\n".bytes)
+                  }
+                } else {
+                  _ = conn.write("+OK\r\n".bytes)
+                }
+              }
+            } else _ {
+            }
+            if keep {
+              alive.push(conn)
+            }
+          }
+          conns = alive
+        }
+        for conn in conns {
+          conn.close()
+        }
+        listener.close()
+      } else _ {
+        port_ch.send(0)
+      }
+      true
+    }
+    port = port_ch.recv() ?? 0
+    if port > 0 {
+      cs = alumna_redis.connect("redis://127.0.0.1:${port}/0", prefix: "c:", cluster: true, timeout_ms: 2000) else e {
+        panic("mock cluster connect: ${e.message()}")
+      }
+      cc = cs.cache()
+      t.check((cc.incr("cnt") ?? 0) == 7, "cluster cache incr via cc.command")
+      cc.delete("k") else _ { panic("cluster del") }
+      t.check((cc.get("hit") ?? "".bytes).to_s() == "hello", "cluster cache get_bytes hit")
+      if _ = cc.get("miss") {
+        t.check(false, "cluster cache miss")
+      } else err {
+        t.check(err.is_nil(), "cluster cache get_bytes miss nil")
+      }
+      if _ = cc.get("ERRKEY") {
+        t.check(false, "cluster cache get_bytes err")
+      } else err {
+        if e = err {
+          t.check(e.message().contains("***@"), "cluster cache get_bytes err sanitized")
+        } else {
+          t.check(false, "expected StoreError")
+        }
+      }
+      cc.set("k", "val".bytes, time.Duration.seconds(10)) else _ { panic("cluster set") }
+      cset_err = switch cc.set("ERRKEY", "val".bytes, time.Duration.seconds(10)) {
+        case StoreError { true }
+        else { false }
+      }
+      t.check(cset_err, "cluster set_px_bytes err propagated")
+      t.check(cc.set_nx("fresh", "v".bytes, time.Duration.seconds(10)) ?? false, "cluster set_px_nx_bytes true")
+      t.check(!(cc.set_nx("exists", "v".bytes, time.Duration.seconds(10)) ?? true), "cluster set_px_nx_bytes false")
+      if _ = cc.set_nx("ERRKEY", "v".bytes, time.Duration.seconds(10)) {
+        t.check(false, "cluster set_nx err")
+      } else _ {
+        t.check(true, "cluster set_px_nx_bytes err propagated")
+      }
+      cs.close()
+    } else {
+      t.check(false, "mock cluster RESP server failed to bind")
     }
     stop_ch.send(1)
     _ = srv.join()

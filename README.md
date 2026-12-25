@@ -135,7 +135,7 @@ Measured against local Docker `redis:7-alpine` with Avant `v0.86.0` (`--release 
 
 ## Testing and CI
 
-- **Offline unit suite (no Redis required):** `avant test --coverage tests/unit/` (**97% lines/statements, 99% branches, 100% functions**; `alumna_redis.av`, `geo.av`, and `keys.av` at **100%**).
+- **Offline unit suite (no Redis required):** `avant test --coverage tests/unit/` (**100% lines, 100% statements, 100% branches, 100% functions** across every file, including `Pool` and `ClusterClient` over in-process mock RESP servers).
 - **Live Redis 7 top-down API suite:** `REDIS_URL=redis://127.0.0.1:6379/0 avant test --coverage tests/api/test_live_redis_api.av` (35 assertions; **72% lines, 82% branches, 94% functions** standalone against live Redis).
 - **Mutation testing gate:** `avant test --mutate --jobs 4 --mutate-filter /alumna_redis --mutate-min 90 tests/unit/` (**115/124 = 92% killed**, 100% on `geo.av` and `store.av`).
 

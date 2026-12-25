@@ -8,7 +8,7 @@
 * **Zero-copy `Bytes` fast paths (`alumna_redis/store.av`):** wired `RedisStore.cache()` (`get`, `set`, `set_nx`) and `SessionStore.set` directly to `Pool` / `ClusterClient` `*_bytes` methods with precomputed key prefixes and zero `Bytes <-> String` copies, enabling end-to-end zero-copy binary `:msgpack` and adaptive LZ4 (`compress_above: 256`) caching.
 * **Redis Cluster hash-tagging (`alumna_redis/keys.av`):** adopted `alumna.parse_cache_key` to hash-tag service keys (`{service_path}`) consistently across single-node and Redis Cluster deployments, falling back to the `k:` namespace if a service path contains `{` or `}` to guarantee strict key injectivity.
 * **Input hardening (`alumna_redis/keys.av`, `alumna_redis/geo.av`):** validated bracketed IPv6 host characters, rejected `,`/`[`/`]` in hosts to prevent Cluster seed-node injection, and validated numeric coordinates and non-negative dimensions in `build_geosearch_cmd`.
-* **Tests, benchmarks & CI:** offline unit suite (97% lines, 99% branches, 100% functions; 100% on `alumna_redis.av`, `geo.av`, `keys.av`), live Redis 7 API suite (35 assertions, 72% standalone line coverage), `--mutate-min 90` CI mutation gate (115/124 = 92% killed), `bench/bench_alumna_redis.av`, `bench/bench_cache_formats.av`, and GitHub Actions CI.
+* **Tests, benchmarks & CI:** offline unit suite (**100% lines, 100% statements, 100% branches, 100% functions** across all files including `Pool` and `ClusterClient`), live Redis 7 API suite (35 assertions, 72% standalone line coverage), `--mutate-min 90` CI mutation gate (115/124 = 92% killed), `bench/bench_alumna_redis.av`, `bench/bench_cache_formats.av`, and GitHub Actions CI.
 
 ### Performance
 
