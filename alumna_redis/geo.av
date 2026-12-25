@@ -133,13 +133,22 @@ pub fn build_geosearch_cmd(
   if has_lonlat && (from_lon.size == 0 || from_lat.size == 0) {
     return StoreError { msg: "geo search: both from_lon and from_lat are required" }
   }
+  if has_lonlat && (!is_numeric_coord(from_lon) || !is_numeric_coord(from_lat)) {
+    return StoreError { msg: "geo search: from_lon and from_lat must be numeric" }
+  }
   has_radius = radius.size > 0
   has_box = box_width.size > 0 || box_height.size > 0
   if has_radius == has_box {
     return StoreError { msg: "geo search: specify either radius or box_width/box_height" }
   }
+  if has_radius && (!is_numeric_coord(radius) || radius.starts_with("-")) {
+    return StoreError { msg: "geo search: radius must be a non-negative number" }
+  }
   if has_box && (box_width.size == 0 || box_height.size == 0) {
     return StoreError { msg: "geo search: both box_width and box_height are required" }
+  }
+  if has_box && (!is_numeric_coord(box_width) || box_width.starts_with("-") || !is_numeric_coord(box_height) || box_height.starts_with("-")) {
+    return StoreError { msg: "geo search: box_width and box_height must be non-negative numbers" }
   }
   if count < 0 {
     return StoreError { msg: "geo search: count must be >= 0" }

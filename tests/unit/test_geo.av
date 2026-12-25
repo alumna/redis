@@ -24,9 +24,9 @@ fn main {
   })
 
   t.test("build_geoadd_cmd and build_geosearch_cmd validation and formatting", () {
-    entries = [GeoMember { longitude: "-46.63", latitude: "-23.55", member: "sp" }]
+    entries = [GeoMember { longitude: "+46.63", latitude: "-29.55", member: "sp" }]
     cmd = build_geoadd_cmd("places", entries, nx: true, ch: true) else _ { panic("geoadd") }
-    t.check(cmd.size == 7 && cmd[0] == "GEOADD" && cmd[2] == "NX" && cmd[3] == "CH" && cmd[6] == "sp", "geoadd nx ch")
+    t.check(cmd.size == 7 && cmd[0] == "GEOADD" && cmd[2] == "NX" && cmd[3] == "CH" && cmd[6] == "sp", "geoadd nx ch with + and digit 9")
 
     cmd_xx = build_geoadd_cmd("places", entries, xx: true) else _ { panic("geoadd xx") }
     t.check(cmd_xx[2] == "XX", "geoadd xx")
@@ -35,6 +35,11 @@ fn main {
       t.check(false, "nx+xx must fail")
     } else _ {
       t.check(true, "nx+xx rejected")
+    }
+    if _ = build_geoadd_cmd("places", [GeoMember { longitude: "", latitude: "1.0", member: "x" }]) {
+      t.check(false, "empty coord must fail")
+    } else _ {
+      t.check(true, "empty GEOADD coord rejected")
     }
     if _ = build_geoadd_cmd("places", [GeoMember { longitude: "NX", latitude: "1.0", member: "x" }]) {
       t.check(false, "non-numeric coord must fail")
@@ -51,7 +56,7 @@ fn main {
     t.check(s1[2] == "FROMLONLAT" && s1[5] == "BYRADIUS" && s1[8] == "ASC" && s1[9] == "COUNT" && s1[11] == "ANY", "geosearch lonlat radius")
 
     s2 = build_geosearch_cmd("places", from_member: "sp", box_width: "20", box_height: "30", unit: :m, sort: :desc) else _ { panic("s2") }
-    t.check(s2[2] == "FROMMEMBER" && s2[4] == "BYBOX" && s2[8] == "DESC", "geosearch member box")
+    t.check(s2.size == 9 && s2[2] == "FROMMEMBER" && s2[4] == "BYBOX" && s2[8] == "DESC", "geosearch member box omits COUNT when count=0")
 
     bad = [
       build_geosearch_cmd("p", radius: "5"),
@@ -61,7 +66,13 @@ fn main {
       build_geosearch_cmd("p", from_member: "a", radius: "5", box_width: "1", box_height: "1"),
       build_geosearch_cmd("p", from_member: "a", box_width: "1"),
       build_geosearch_cmd("p", from_member: "a", radius: "5", count: -1),
-      build_geosearch_cmd("p", from_member: "a", radius: "5", any: true)
+      build_geosearch_cmd("p", from_member: "a", radius: "5", any: true),
+      build_geosearch_cmd("p", from_lon: "bad", from_lat: "1.0", radius: "5"),
+      build_geosearch_cmd("p", from_lon: "1.0", from_lat: "bad", radius: "5"),
+      build_geosearch_cmd("p", from_member: "a", radius: "-5"),
+      build_geosearch_cmd("p", from_member: "a", radius: "abc"),
+      build_geosearch_cmd("p", from_member: "a", box_width: "-1", box_height: "5"),
+      build_geosearch_cmd("p", from_member: "a", box_width: "5", box_height: "abc")
     ]
     all_err = true
     for r in bad {
@@ -123,6 +134,19 @@ fn main {
     ) else _ { panic("rich") }
     c_ok = if _ = rich_hits[0].coord { true } else { false }
     t.check(rich_hits.size == 1 && rich_hits[0].member == "sp" && (rich_hits[0].distance ?? "") == "1.23" && (rich_hits[0].hash ?? 0) == 12345 && c_ok, "rich geo hits")
+
+    // Truncated extra rows must not crash (bounds check on idx < row.size)
+    trunc_hits = parse_geo_hits(
+      redis.Reply.array([
+        redis.Reply.array([redis.Reply.str("a")]),
+        redis.Reply.array([redis.Reply.str("b"), redis.Reply.str("2.0")]),
+        redis.Reply.array([redis.Reply.str("c"), redis.Reply.str("3.0"), redis.Reply.int_val(99)])
+      ]),
+      with_dist: true,
+      with_hash: true,
+      with_coord: true
+    ) else _ { panic("trunc") }
+    t.check(trunc_hits.size == 3 && trunc_hits[0].distance.is_nil() && trunc_hits[1].hash.is_nil() && trunc_hits[2].coord.is_nil(), "truncated geo rows handled safely")
 
     if _ = parse_geo_hits(redis.Reply.int_val(0)) {
       t.check(false, "non-array hits must fail")

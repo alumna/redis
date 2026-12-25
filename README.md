@@ -90,8 +90,8 @@ Passing `cluster: true` to `connect(...)` uses `avant-redis`'s thread-safe `cons
 ## Cache, Sessions & Rate Limiting
 
 - **`store.cache()`** implements `alumna.Cache` (`get`, `set`, `set_nx`, `delete`, `incr`). Positive sub-millisecond TTLs round up to `1 ms`; TTLs `<= 0` return `StoreError`; TTLs above 100 years clamp safely. `get`, `set`, `set_nx`, `delete`, and `incr` use `redis.Pool` / `redis.ClusterClient` zero-copy `Bytes` fast paths with no intermediate string conversion, so binary `format: :msgpack` and adaptive LZ4 (`compress_above: 256`) cache payloads stay zero-copy end-to-end.
-- **`store.session_store(ttl:)`** implements `alumna.SessionStore` with absolute `PX` expiry per `set`.
-- **`store.rate_limit_store()`** executes an atomic Lua `INCR` + `PEXPIRE` / `PTTL` script in a single round-trip, returning `RateHit { count, reset_in_sec }`.
+- **`store.session_store(ttl:)`** implements `alumna.SessionStore` with absolute `PX` expiry per `set` via the zero-copy `set_px_bytes` fast path.
+- **`store.rate_limit_store()`** executes an atomic Lua `INCR` + `PEXPIRE` / `PTTL` script in a single round-trip via `EVALSHA` (with automatic `NOSCRIPT` fallback to `EVAL`), returning `RateHit { count, reset_in_sec }`.
 
 ## Geospatial Index (`GeoStore`)
 
@@ -112,17 +112,18 @@ Supported methods: `add(name, entries, nx:, xx:, ch:)`, `pos(name, members)`, `d
 
 - **Thread-safe `const class`:** Share one `RedisStore` across all Alumna HTTP/WebSocket worker threads via `redis.Pool`.
 - **Credential sanitization:** URLs in error messages have `user:pass@` stripped to `***@`.
-- **Input validation:** URLs reject control characters, whitespace, invalid ports, and unsupported schemes before touching the network.
+- **Input validation:** URLs reject control characters, whitespace, invalid ports, invalid IPv6 literals, comma/bracket host injection, and unsupported schemes before touching the network; cache keys with `{`/`}` in service paths fall back to the `k:` namespace to guarantee strict key injectivity; `GeoStore` validates numeric coordinates and non-negative search dimensions.
 
 ## Benchmarks
 
-Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) with Avant `--release --cpu=native`, median of 3 rounds (`bench/bench_alumna_redis.av`):
+Measured against local Docker `redis:7-alpine` with Avant `v0.86.0` (`--release --cpu=native`), median of 3 rounds (`bench/bench_alumna_redis.av`):
 
-| Workload | Throughput (ops/s) | vs. raw C `libvalkey` |
+| Workload | Throughput (ops/s) | Peak RSS (`VmHWM`) |
 | --- | ---: | ---: |
-| Single-thread `Cache` `SET+GET` (with `{path}` hash-tag) | 10,691 | **0.99×** |
-| Single-thread `RateLimitStore.hit` (atomic Lua) | 8,986 | — |
-| 8-thread concurrent `Cache` `SET+GET` (`pool_size: 16`) | 37,130 | **0.98×** |
+| Single-thread `Cache` `SET+GET` (with `{/items}` hash-tag) | **10,942** | 4.4 MiB |
+| Single-thread `SessionStore` `SET+GET` (`set_px_bytes`) | **10,444** | 4.4 MiB |
+| Single-thread `RateLimitStore.hit` (atomic Lua `EVALSHA`) | **9,524** | 4.4 MiB |
+| 8-thread concurrent `Cache` `SET+GET` (`pool_size: 16`) | **38,341** | 4.4 MiB |
 
 **Cache format comparison (`:json` vs `:msgpack` vs `:msgpack` + adaptive LZ4)** — measured with `bench/bench_cache_formats.av` (1,000 cached `:get` records + 200 cached 50-record `:find` pages = 1,201 keys, median of 3 rounds against live Docker `redis:7-alpine`):
 
@@ -134,9 +135,9 @@ Measured against local Docker `redis:7-alpine` (`--save "" --appendonly no`) wit
 
 ## Testing and CI
 
-- **Offline unit suite (no Redis required):** `avant test --coverage tests/unit/` (96% lines, 98% branches, 100% functions; `geo.av` 100%, `keys.av` 99%).
-- **Live Redis 7 top-down API suite:** `REDIS_URL=redis://127.0.0.1:6379/0 avant test tests/api/test_live_redis_api.av` (combined Unit ∪ API coverage: **99% lines, 98% branches, 100% functions**).
-- **Mutation testing:** `avant test --mutate --jobs 8 tests/unit/test_keys.av tests/unit/test_geo.av`.
+- **Offline unit suite (no Redis required):** `avant test --coverage tests/unit/` (**97% lines/statements, 99% branches, 100% functions**; `alumna_redis.av`, `geo.av`, and `keys.av` at **100%**).
+- **Live Redis 7 top-down API suite:** `REDIS_URL=redis://127.0.0.1:6379/0 avant test --coverage tests/api/test_live_redis_api.av` (35 assertions; **72% lines, 82% branches, 94% functions** standalone against live Redis).
+- **Mutation testing gate:** `avant test --mutate --jobs 4 --mutate-filter /alumna_redis --mutate-min 90 tests/unit/` (**115/124 = 92% killed**, 100% on `geo.av` and `store.av`).
 
 ## License
 

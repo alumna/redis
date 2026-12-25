@@ -13,7 +13,8 @@ fn main {
   url = process.env("REDIS_URL") ?? "redis://127.0.0.1:6398/0"
 
   t.test("full Alumna App HTTP CRUD + Cache + Session + RateLimit + Geo against live Redis", () {
-    store = alumna_redis.connect(url, prefix: "alumna_api_test:") else e {
+    run_prefix = "alumna_api_test_${now_us()}:"
+    store = alumna_redis.connect(url, prefix: run_prefix) else e {
       panic("connect failed: ${e.message()}")
     }
     defer store.close()
@@ -109,24 +110,66 @@ fn main {
     t.check((got_bin ?? "".bytes) == bin_val, "zero-copy Bytes roundtrips embedded NUL and non-UTF-8 bytes")
     cache.delete("direct:bin") else _ { panic("cache del bin") }
 
-    // 4. GeoStore live checks
+    // 4. GeoStore live checks (all units, sort orders, box/lonlat, with_hash, empty & invalid args)
     geo = store.geo()
     _ = geo.remove("cities", ["sp", "rj"])
+    t.check((geo.add("cities", []) ?? -1) == 0, "geo add empty")
+    t.check((geo.pos("cities", []) ?? []).size == 0, "geo pos empty")
+    t.check((geo.hash("cities", []) ?? []).size == 0, "geo hash empty")
+    t.check((geo.remove("cities", []) ?? -1) == 0, "geo remove empty")
     added = geo.add("cities", [
       GeoMember { longitude: "-46.6333", latitude: "-23.5505", member: "sp" },
       GeoMember { longitude: "-43.1729", latitude: "-22.9068", member: "rj" }
-    ]) else _ { panic("geo add") }
+    ], nx: true, ch: true) else _ { panic("geo add") }
     t.check(added == 2, "geo add 2 cities")
+    t.check((geo.add("cities", [GeoMember { longitude: "-46.6333", latitude: "-23.5505", member: "sp" }], xx: true) ?? -1) == 0, "geo add xx")
     pts = geo.pos("cities", ["sp", "missing"]) else _ { panic("geo pos") }
     t.check(pts.size == 2, "geo pos 2 entries")
-    dist = geo.dist("cities", "sp", "rj", unit: :km) else _ { panic("geo dist") }
-    t.check((dist ?? "").size > 0, "geo dist sp->rj km")
-    hashes = geo.hash("cities", ["sp"]) else _ { panic("geo hash") }
-    t.check(hashes.size == 1, "geo hash 1 entry")
-    hits = geo.search("cities", from_member: "sp", radius: "500", unit: :km, sort: :asc, with_dist: true, with_coord: true) else _ { panic("geo search") }
-    t.check(hits.size == 2 && hits[0].member == "sp" && hits[1].member == "rj", "geo search finds sp + rj")
+    dist_km = geo.dist("cities", "sp", "rj", unit: :km) else _ { panic("geo dist km") }
+    dist_m = geo.dist("cities", "sp", "rj", unit: :m) else _ { panic("geo dist m") }
+    dist_ft = geo.dist("cities", "sp", "rj", unit: :ft) else _ { panic("geo dist ft") }
+    dist_mi = geo.dist("cities", "sp", "rj", unit: :mi) else _ { panic("geo dist mi") }
+    t.check((dist_km ?? "").size > 0 && (dist_m ?? "").size > 0 && (dist_ft ?? "").size > 0 && (dist_mi ?? "").size > 0, "geo dist all units")
+    if _ = geo.dist("cities", "sp", "missing") {
+      t.check(false, "geo dist missing should be nil")
+    } else err {
+      t.check(err.is_nil(), "geo dist missing returns nil")
+    }
+    hashes = geo.hash("cities", ["sp", "missing"]) else _ { panic("geo hash") }
+    t.check(hashes.size == 2 && !(hashes[0].is_nil()) && hashes[1].is_nil(), "geo hash hit + nil")
+    hits = geo.search("cities", from_member: "sp", radius: "500", unit: :km, sort: :asc, with_dist: true, with_hash: true, with_coord: true) else _ { panic("geo search") }
+    t.check(hits.size == 2 && hits[0].member == "sp" && hits[1].member == "rj" && !(hits[0].hash.is_nil()), "geo search finds sp + rj with hash")
+    box_hits = geo.search("cities", from_lon: "-46.6333", from_lat: "-23.5505", box_width: "1000", box_height: "1000", unit: :km, sort: :desc, count: 1, any: true) else _ { panic("geo box search") }
+    t.check(box_hits.size == 1, "geo box search lonlat desc count+any")
     rem = geo.remove("cities", ["sp", "rj"]) else _ { panic("geo remove") }
     t.check(rem == 2, "geo remove 2")
+
+    // 5. from_env facade & live error/miss paths
+    env_store = alumna_redis.from_env("REDIS_URL", prefix: "alumna_env_test:") else e {
+      panic("from_env failed: ${e.message()}")
+    }
+    defer env_store.close()
+    t.check((env_store.ping() ?? "") == "PONG", "from_env live ping")
+    ec = env_store.cache()
+    if _ = ec.get("never_existed") {
+      t.check(false, "live cache miss")
+    } else err {
+      t.check(err.is_nil(), "live cache miss returns nil")
+    }
+    ec.set("not_an_int", "abc".bytes, time.Duration.seconds(10)) else _ { panic("set not_an_int") }
+    if _ = ec.incr("not_an_int") {
+      t.check(false, "incr on string must fail")
+    } else _ {
+      t.check(true, "live incr on non-integer propagates StoreError")
+    }
+    ec.delete("not_an_int") else _ { panic("del not_an_int") }
+    es = env_store.session_store(ttl: time.Duration.millis(0))
+    t.check(es.default_ttl == time.Duration.hours(24), "live session_store non-positive ttl fallback")
+    if _ = (es.get_fn)("never_existed_sid") {
+      t.check(false, "live session miss")
+    } else err {
+      t.check(err.is_nil(), "live session miss returns nil")
+    }
     nil
   })
 

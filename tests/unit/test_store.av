@@ -2,8 +2,9 @@
 
 import alumna.error { StoreError }
 import alumna_redis
-import alumna_redis.store { RedisStore, parse_rate_limit_reply }
+import alumna_redis.store { RedisStore, parse_rate_limit_reply, rate_limit_lua_sha }
 import redis
+import std.net
 import std.sync
 import std.testing
 import std.time
@@ -13,6 +14,9 @@ class FakeKv {
   pub ints: Hash(String, Int) = Hash(String, Int).new()
   pub closed: Bool = false
   pub fail_next: Bool = false
+  pub script_loaded: Bool = false
+  pub evalsha_hits: Int = 0
+  pub eval_hits: Int = 0
 
   pub fn initialize {
   }
@@ -53,7 +57,19 @@ fn make_fake_store(kv_mu: sync.Mutex(FakeKv)): RedisStore {
           kv.ints[args[1]] = cur
           return redis.Reply.int_val(cur)
         }
+        if cmd == "EVALSHA" {
+          if !kv.script_loaded || args[1] != rate_limit_lua_sha {
+            return redis.RedisError { msg: "NOSCRIPT No matching script. Please use EVAL." }
+          }
+          kv.evalsha_hits += 1
+          k = args[3]
+          cur = (kv.ints.get(k) ?? 0) + 1
+          kv.ints[k] = cur
+          return redis.Reply.array([redis.Reply.int_val(cur), redis.Reply.int_val(1500)])
+        }
         if cmd == "EVAL" {
+          kv.script_loaded = true
+          kv.eval_hits += 1
           k = args[3]
           cur = (kv.ints.get(k) ?? 0) + 1
           kv.ints[k] = cur
@@ -132,11 +148,21 @@ fn main {
       t.check(is_nil, "session deleted returns nil")
     }
 
-    // RateLimitStore
+    // RateLimitStore (1st hit gets NOSCRIPT -> EVAL fallback; 2nd hit succeeds via EVALSHA)
     rl = store.rate_limit_store()
     h1 = rl.hit("ip:1", time.Duration.seconds(60)) else _ { panic("rl1") }
     h2 = rl.hit("ip:1", time.Duration.seconds(60)) else _ { panic("rl2") }
     t.check(h1.count == 1 && h2.count == 2 && h1.reset_in_sec == 2, "rate limit increments")
+    eval_stats = kv_mu.with (kv): Bool { kv.eval_hits == 1 && kv.evalsha_hits == 1 }
+    t.check(eval_stats, "rate limit uses EVALSHA with NOSCRIPT->EVAL fallback")
+
+    // Non-NOSCRIPT error on EVALSHA propagates immediately without EVAL fallback
+    kv_mu.with (kv) { kv.fail_next = true }
+    if _ = rl.hit("ip:1", time.Duration.seconds(60)) {
+      t.check(false, "rate limit error must propagate")
+    } else e {
+      t.check(e.message() == "down redis://***@127.0.0.1:6379", "rate limit error sanitized")
+    }
 
     // Error propagation + credential sanitization
     kv_mu.with (kv) { kv.fail_next = true }
@@ -173,8 +199,13 @@ fn main {
     }
     if _ = alumna_redis.from_env("ALUMNA_REDIS_NONEXISTENT_ENV_VAR_XYZ") {
       t.check(false, "missing env must fail")
-    } else _ {
-      t.check(true, "from_env rejects missing env")
+    } else e {
+      t.check(e.message().contains("missing environment variable"), "from_env rejects missing env")
+    }
+    if _ = alumna_redis.from_env("PATH") {
+      t.check(false, "invalid URL in PATH must fail")
+    } else e {
+      t.check(e.message().contains("must start with redis://"), "from_env passes non-empty env to connect")
     }
     if _ = alumna_redis.connect("redis://127.0.0.1:1", timeout_ms: 100) {
       t.check(false, "unreachable port must fail")
@@ -191,6 +222,134 @@ fn main {
     } else e {
       t.check(e.message().contains("database 0"), "cluster rejects non-zero db")
     }
+    nil
+  })
+
+  t.test("Pool fast paths against in-process mock RESP server", () {
+    port_ch = sync.Channel(Int).new(1)
+    stop_ch = sync.Channel(Int).new(1)
+    srv = spawn {
+      if listener = net.TcpListener.listen("127.0.0.1", 0) {
+        port_ch.send(listener.port())
+        if conn = listener.accept(5000) {
+          defer conn.close()
+          _ = conn.set_read_timeout(200)
+          while stop_ch.try_recv().is_nil() {
+            if chunk = conn.read(4096) {
+              if chunk.size == 0 {
+                break
+              }
+              req = chunk.to_s()
+              if req.contains("ERRKEY") {
+                _ = conn.write("-ERR fail redis://u:pw@127.0.0.1:6379\r\n".bytes)
+              } else if req.contains("PING") {
+                _ = conn.write("+PONG\r\n".bytes)
+              } else if req.contains("GET") {
+                if req.contains("miss") {
+                  _ = conn.write("$-1\r\n".bytes)
+                } else {
+                  _ = conn.write("$5\r\nhello\r\n".bytes)
+                }
+              } else if req.contains("SET") {
+                if req.contains("NX") && req.contains("exists") {
+                  _ = conn.write("$-1\r\n".bytes)
+                } else {
+                  _ = conn.write("+OK\r\n".bytes)
+                }
+              } else if req.contains("DEL") {
+                _ = conn.write(":1\r\n".bytes)
+              } else if req.contains("INCR") {
+                _ = conn.write(":7\r\n".bytes)
+              } else if req.contains("EVALSHA") {
+                _ = conn.write("*2\r\n:1\r\n:1000\r\n".bytes)
+              } else {
+                _ = conn.write("+OK\r\n".bytes)
+              }
+            } else _ {
+            }
+          }
+        } else _ {
+        }
+        listener.close()
+      } else _ {
+        port_ch.send(0)
+      }
+      true
+    }
+    port = port_ch.recv() ?? 0
+    if port > 0 {
+      s = alumna_redis.connect("redis://127.0.0.1:${port}/0", prefix: "m:", pool_size: 1, timeout_ms: 2000) else e {
+        panic("mock connect: ${e.message()}")
+      }
+      t.check((s.ping() ?? "") == "PONG", "pool ping")
+      mc = s.cache()
+      t.check((mc.get("hit") ?? "".bytes).to_s() == "hello", "pool cache get_bytes hit")
+      if _ = mc.get("miss") {
+        t.check(false, "pool cache miss")
+      } else err {
+        is_nil = if _ = err { false } else { true }
+        t.check(is_nil, "pool cache get_bytes miss nil")
+      }
+      if _ = mc.get("ERRKEY") {
+        t.check(false, "pool cache get_bytes err")
+      } else err {
+        if e = err {
+          t.check(e.message().contains("***@"), "pool cache get_bytes err sanitized")
+        } else {
+          t.check(false, "expected StoreError")
+        }
+      }
+      mc.set("k", "val".bytes, time.Duration.seconds(10)) else _ { panic("pool set") }
+      set_err = switch mc.set("ERRKEY", "val".bytes, time.Duration.seconds(10)) {
+        case StoreError { true }
+        else { false }
+      }
+      t.check(set_err, "pool set_px_bytes err propagated")
+      t.check(mc.set_nx("fresh", "v".bytes, time.Duration.seconds(10)) ?? false, "pool set_px_nx_bytes true")
+      t.check(!(mc.set_nx("exists", "v".bytes, time.Duration.seconds(10)) ?? true), "pool set_px_nx_bytes false")
+      if _ = mc.set_nx("ERRKEY", "v".bytes, time.Duration.seconds(10)) {
+        t.check(false, "pool set_nx err")
+      } else _ {
+        t.check(true, "pool set_px_nx_bytes err propagated")
+      }
+      mc.delete("k") else _ { panic("pool del") }
+      del_err = switch mc.delete("ERRKEY") {
+        case StoreError { true }
+        else { false }
+      }
+      t.check(del_err, "pool del_key err propagated")
+      t.check((mc.incr("cnt") ?? 0) == 7, "pool incr_key")
+      if _ = mc.incr("ERRKEY") {
+        t.check(false, "pool incr err")
+      } else _ {
+        t.check(true, "pool incr_key err propagated")
+      }
+
+      ms = s.session_store()
+      t.check(((ms.get_fn)("hit") ?? "") == "hello", "pool session get_str hit")
+      if _ = (ms.get_fn)("miss") {
+        t.check(false, "pool session miss")
+      } else err {
+        is_nil = if _ = err { false } else { true }
+        t.check(is_nil, "pool session get_str miss nil")
+      }
+      if _ = (ms.get_fn)("ERRKEY") {
+        t.check(false, "pool session err")
+      } else err {
+        t.check(!err.is_nil(), "pool session get_str err propagated")
+      }
+      (ms.set_fn)("sid", "data", time.Duration.seconds(10)) else _ { panic("pool session set") }
+      (ms.delete_fn)("sid") else _ { panic("pool session del") }
+
+      mrl = s.rate_limit_store()
+      mh = mrl.hit("k", time.Duration.seconds(10)) else _ { panic("pool rl") }
+      t.check(mh.count == 1 && mh.reset_in_sec == 1, "pool rate_limit_store EVALSHA")
+      s.close()
+    } else {
+      t.check(false, "mock RESP server failed to bind")
+    }
+    stop_ch.send(1)
+    _ = srv.join()
     nil
   })
 

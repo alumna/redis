@@ -70,9 +70,6 @@ fn rfind_byte(s: String, ch: Int): Int {
 
 fn find_scheme_sep(s: String, from: Int): Int {
   bs = s.bytes
-  if bs.size < 3 {
-    return -1
-  }
   i = from
   limit = bs.size - 2
   while i < limit {
@@ -129,6 +126,18 @@ pub fn sanitize_error(msg: String): String {
     pos = auth_end
   }
   buf.to_s()
+}
+
+fn is_valid_ipv6_host(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    b = bs[i]
+    ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) || b == 58 || b == 46
+    if !ok {
+      return false
+    }
+  }
+  true
 }
 
 pub fn parse_redis_url(url: String): ParsedUrl | StoreError {
@@ -192,6 +201,9 @@ pub fn parse_redis_url(url: String): ParsedUrl | StoreError {
       return StoreError { msg: "redis url has invalid IPv6 host" }
     }
     host = hostport[1..close_b]
+    if !is_valid_ipv6_host(host) {
+      return StoreError { msg: "redis url has invalid IPv6 host" }
+    }
     tail = hostport[(close_b + 1)..hostport.size]
     if tail.size > 0 {
       if !tail.starts_with(":") {
@@ -222,6 +234,9 @@ pub fn parse_redis_url(url: String): ParsedUrl | StoreError {
 
   if host.size == 0 {
     return StoreError { msg: "redis url missing host" }
+  }
+  if host.contains(",") || host.contains("[") || host.contains("]") {
+    return StoreError { msg: "redis url has invalid character in host" }
   }
 
   ParsedUrl {
@@ -274,12 +289,32 @@ pub fn format_prefixed_key(global_prefix: String, port_prefix: String, key: Stri
 //   alumna:fgen:/posts            -> <prefix><cache_prefix>s:{/posts}:fgen
 //   alumna:find:3:6:/posts:abc    -> <prefix><cache_prefix>s:{/posts}:find:3:abc
 //   custom:key                    -> <prefix><cache_prefix>k:custom:key
-pub fn format_cache_key(global_prefix: String, cache_prefix: String, key: String): String {
-  pk = parse_cache_key(key)
-  switch pk.kind {
-    case get { "${global_prefix}${cache_prefix}s:{${pk.path}}:get:${pk.tail}" }
-    case fgen { "${global_prefix}${cache_prefix}s:{${pk.path}}:fgen" }
-    case find { "${global_prefix}${cache_prefix}s:{${pk.path}}:find:${pk.gen}:${pk.tail}" }
-    case other { "${global_prefix}${cache_prefix}k:${key}" }
+pub fn format_cache_key_prefixed(combined_prefix: String, key: String): String {
+  if !key.starts_with("alumna:") {
+    return "${combined_prefix}k:${key}"
   }
+  pk = parse_cache_key(key)
+  if pk.path.contains("{") || pk.path.contains("}") {
+    return "${combined_prefix}k:${key}"
+  }
+  switch pk.kind {
+    case get {
+      if !key.starts_with("alumna:get:${pk.path.size}:") {
+        return "${combined_prefix}k:${key}"
+      }
+      "${combined_prefix}s:{${pk.path}}:get:${pk.tail}"
+    }
+    case fgen { "${combined_prefix}s:{${pk.path}}:fgen" }
+    case find {
+      if !key.starts_with("alumna:find:${pk.gen}:${pk.path.size}:") {
+        return "${combined_prefix}k:${key}"
+      }
+      "${combined_prefix}s:{${pk.path}}:find:${pk.gen}:${pk.tail}"
+    }
+    case other { "${combined_prefix}k:${key}" }
+  }
+}
+
+pub fn format_cache_key(global_prefix: String, cache_prefix: String, key: String): String {
+  format_cache_key_prefixed("${global_prefix}${cache_prefix}", key)
 }

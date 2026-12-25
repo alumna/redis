@@ -1,15 +1,16 @@
 # alumna-redis Changelog
 
-## 0.4.0 - 2026-12-22
+## 0.4.0 - 2026-12-25
 
 ### Added
 
-* **Complete Avant rewrite (`alumna_redis.av`, `alumna_redis/`):** thread-safe `const class RedisStore` providing `Cache`, `SessionStore`, atomic Lua `RateLimitStore`, and `GeoStore` backed by `avant-redis` (`Pool` and `ClusterClient`) for Alumna Backend in Avant (`>= v0.86.0`).
-* **Zero-copy `Bytes` cache fast paths (`alumna_redis/store.av`):** wired `RedisStore.cache()` (`get`, `set`, `set_nx`) directly to `Pool` / `ClusterClient` `*_bytes` methods with zero `Bytes <-> String` copies, enabling end-to-end zero-copy binary `:msgpack` and adaptive LZ4 (`compress_above: 256`) caching.
-* **Redis Cluster hash-tagging (`alumna_redis/keys.av`):** adopted `alumna.parse_cache_key` to hash-tag service keys (`{service_path}`) consistently across single-node and Redis Cluster deployments.
-* **Tests, benchmarks & CI:** 96 offline unit assertions, 23 live Redis 7 API assertions, `bench/bench_alumna_redis.av`, `bench/bench_cache_formats.av`, and GitHub Actions CI.
+* **Complete Avant rewrite (`alumna_redis.av`, `alumna_redis/`):** thread-safe `const class RedisStore` providing `Cache`, `SessionStore`, atomic Lua `RateLimitStore` (`EVALSHA` with automatic `NOSCRIPT` fallback), and `GeoStore` backed by `avant-redis` (`Pool` and `ClusterClient`) for Alumna Backend in Avant (`>= v0.86.0`).
+* **Zero-copy `Bytes` fast paths (`alumna_redis/store.av`):** wired `RedisStore.cache()` (`get`, `set`, `set_nx`) and `SessionStore.set` directly to `Pool` / `ClusterClient` `*_bytes` methods with precomputed key prefixes and zero `Bytes <-> String` copies, enabling end-to-end zero-copy binary `:msgpack` and adaptive LZ4 (`compress_above: 256`) caching.
+* **Redis Cluster hash-tagging (`alumna_redis/keys.av`):** adopted `alumna.parse_cache_key` to hash-tag service keys (`{service_path}`) consistently across single-node and Redis Cluster deployments, falling back to the `k:` namespace if a service path contains `{` or `}` to guarantee strict key injectivity.
+* **Input hardening (`alumna_redis/keys.av`, `alumna_redis/geo.av`):** validated bracketed IPv6 host characters, rejected `,`/`[`/`]` in hosts to prevent Cluster seed-node injection, and validated numeric coordinates and non-negative dimensions in `build_geosearch_cmd`.
+* **Tests, benchmarks & CI:** offline unit suite (97% lines, 99% branches, 100% functions; 100% on `alumna_redis.av`, `geo.av`, `keys.av`), live Redis 7 API suite (35 assertions, 72% standalone line coverage), `--mutate-min 90` CI mutation gate (115/124 = 92% killed), `bench/bench_alumna_redis.av`, `bench/bench_cache_formats.av`, and GitHub Actions CI.
 
 ### Performance
 
-* **Core ops (`bench/bench_alumna_redis.av`):** `10,691 ops/s` single-thread `Cache SET+GET` (`0.99×` of raw C `libvalkey`), `37,130 ops/s` 8-thread concurrent `Cache SET+GET` (`0.98×` of C).
+* **Core ops (`bench/bench_alumna_redis.av`, Avant v0.86.0 `--release --cpu=native`, 4.4 MiB peak RSS):** `10,942 ops/s` single-thread `Cache SET+GET` (+9.3%), `10,444 ops/s` `SessionStore SET+GET`, `9,524 ops/s` `RateLimitStore.hit` (`EVALSHA`, +4.1%), `38,341 ops/s` 8-thread concurrent `Cache SET+GET` (+5.3%).
 * **Cache format comparison (`bench/bench_cache_formats.av`, 1,201 keys):** `:msgpack` + LZ4 (`compress_above: 256`) uses **76.2% less Redis RAM (4.20× reduction)** (`0.87 MiB` vs `3.65 MiB` for `:json`) and improves 50-record `:find` hit throughput by **+26.7%** (`2,512` vs `1,983 ops/s`).

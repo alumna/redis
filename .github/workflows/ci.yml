@@ -48,6 +48,9 @@ jobs:
           avant test --coverage --junit junit-unit.xml tests/unit/
           cp coverage/lcov.info coverage/unit.lcov
 
+      - name: Mutation tests
+        run: avant test --mutate --jobs 4 --mutate-filter /alumna_redis --mutate-min 90 tests/unit/
+
       - name: Live Redis 7 API tests with coverage
         env:
           REDIS_URL: redis://127.0.0.1:6379/0

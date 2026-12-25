@@ -31,6 +31,15 @@ fn main {
 
     u5 = parse_redis_url("redis://[::1]/") else _ { panic("u5") }
     t.check(u5.host == "::1" && u5.port == 6379 && u5.db == 0, "ipv6 default port + trailing slash")
+
+    u6 = parse_redis_url("redis://@127.0.0.1:9/9") else _ { panic("u6") }
+    t.check(u6.host == "127.0.0.1" && u6.port == 9 && u6.db == 9 && u6.username == "" && u6.password == "", "empty userinfo + digit 9 boundary")
+
+    u7 = parse_redis_url("redis://:pw@127.0.0.1/2147483647") else _ { panic("u7") }
+    t.check(u7.host == "127.0.0.1" && u7.username == "" && u7.password == "pw" && u7.db == 2147483647, "empty username + INT32_MAX db")
+
+    u8 = parse_redis_url("redis://[09AFaf::1.0]") else _ { panic("u8") }
+    t.check(u8.host == "09AFaf::1.0" && u8.port == 6379 && u8.db == 0, "ipv6 bare with hex boundaries")
     nil
   })
 
@@ -39,6 +48,7 @@ fn main {
       "",
       "redis://127.0.0.1:6379/0\n",
       "redis://127.0.0.1:6379/0 ",
+      "redis://127.0.0.1 ",
       "redis://127.0.0.1:6379/0\u{7f}",
       "rediss://127.0.0.1:6379",
       "http://127.0.0.1:6379",
@@ -51,6 +61,7 @@ fn main {
       "redis://127.0.0.1:999999999999",
       "redis://127.0.0.1:6379/abc",
       "redis://127.0.0.1:6379/2147483648",
+      "redis://127.0.0.1:6379/2147483650",
       "redis://127.0.0.1?foo=bar",
       "redis://127.0.0.1#frag",
       "redis://a:b:6379",
@@ -58,7 +69,12 @@ fn main {
       "redis://[::1]extra",
       "redis://[::1]:0",
       "redis://[::1]:65536",
-      "redis://[::1]:nope"
+      "redis://[::1]:nope",
+      "redis://[::1]:",
+      "redis://[127.0.0.1:7000,evil.host]:6379/0",
+      "redis://127.0.0.1,evil.host:6379/0",
+      "redis://bad[host]:6379/0",
+      "redis://[::g]:6379/0"
     ]
     all_err = true
     for u in bad_urls {
@@ -68,6 +84,26 @@ fn main {
       }
     }
     t.check(all_err, "all invalid URLs return StoreError")
+    if _ = parse_redis_url("?q") {
+      t.check(false, "?q must fail")
+    } else e {
+      t.check(e.message().contains("query or fragment"), "? at index 0 rejected as query")
+    }
+    if _ = parse_redis_url("#f") {
+      t.check(false, "#f must fail")
+    } else e {
+      t.check(e.message().contains("query or fragment"), "# at index 0 rejected as fragment")
+    }
+    if _ = parse_redis_url("redis://[]") {
+      t.check(false, "empty ipv6 must fail")
+    } else e {
+      t.check(e.message().contains("IPv6"), "empty ipv6 reports IPv6 error")
+    }
+    if _ = parse_redis_url("redis://127.0.0.1 ") {
+      t.check(false, "space in host must fail")
+    } else e {
+      t.check(e.message().contains("whitespace"), "space byte 32 rejected as whitespace")
+    }
     u_max = parse_redis_url("redis://127.0.0.1:65535/0") else _ { panic("65535") }
     u_max6 = parse_redis_url("redis://[::1]:65535/0") else _ { panic("v6 65535") }
     t.check(u_max.port == 65535 && u_max6.port == 65535, "port 65535 boundary accepted")
@@ -83,6 +119,10 @@ fn main {
     t.check(sanitize_error("failed redis://p@ssword@127.0.0.1:6379/0") == "failed redis://***@127.0.0.1:6379/0", "strips @ inside password")
     t.check(sanitize_error("a http://ok/x b redis://u:pw@10.0.0.1:6379/0") == "a http://ok/x b redis://***@10.0.0.1:6379/0", "sanitizes second URL")
     t.check(sanitize_error("redis://host:6379 contact admin@example.com") == "redis://host:6379 contact admin@example.com", "stops at whitespace before unrelated email")
+    t.check(sanitize_error("redis://@127.0.0.1") == "redis://***@127.0.0.1", "redacts @ immediately after scheme")
+    t.check(sanitize_error("x://@") == "x://***@", "redacts @ at end of string")
+    t.check(sanitize_error("x://a@b?c=1") == "x://***@b?c=1", "stops authority at ?")
+    t.check(sanitize_error("x://a@b#c") == "x://***@b#c", "stops authority at #")
     nil
   })
 
@@ -107,6 +147,8 @@ fn main {
     t.check(pttl_to_reset_sec(1001, 5000) == 2, "1001ms -> 2s")
     t.check(pttl_to_reset_sec(-1, 2500) == 3, "negative pttl uses fallback")
     t.check(pttl_to_reset_sec(-1, 0) == 1, "zero fallback returns 1")
+    t.check(pttl_to_reset_sec(-1, -500) == 1, "negative fallback returns 1")
+    t.check(pttl_to_reset_sec(1000, 5000) == 1, "exact 1000ms -> 1s")
     t.check(pttl_to_reset_sec(9223372036854775807, 5000) > 0, "INT64_MAX pttl does not overflow")
     nil
   })
@@ -128,6 +170,14 @@ fn main {
     t.check(format_cache_key("", "alumna:cache:", "alumna:fgen:") == "alumna:cache:k:alumna:fgen:", "empty fgen falls back")
     t.check(format_cache_key("", "alumna:cache:", "alumna:find::6:/p:h") == "alumna:cache:k:alumna:find::6:/p:h", "empty find gen falls back")
     t.check(format_cache_key("", "alumna:cache:", "alumna:find:1:nocolon") == "alumna:cache:k:alumna:find:1:nocolon", "malformed find falls back")
+    // Paths containing '{' or '}' fall back to k: so s:{path}:... stays strictly injective
+    k_fgen_brace = format_cache_key("", "", "alumna:fgen:/posts}:get:1")
+    k_get_brace = format_cache_key("", "", "alumna:get:6:/posts:1}:fgen")
+    t.check(k_fgen_brace != k_get_brace, "brace in service path cannot collide across fgen and get")
+    t.check(k_fgen_brace == "k:alumna:fgen:/posts}:get:1", "brace path falls back to k: namespace")
+    t.check(format_cache_key("", "", "alumna:fgen:/a{b") == "k:alumna:fgen:/a{b", "open brace path falls back to k: namespace")
+    t.check(format_cache_key("", "", "alumna:get:06:/posts:12") == "k:alumna:get:06:/posts:12", "leading-zero get length falls back to k: for strict injectivity")
+    t.check(format_cache_key("", "", "alumna:find:3:06:/posts:abc") == "k:alumna:find:3:06:/posts:abc", "leading-zero find length falls back to k: for strict injectivity")
     nil
   })
 
