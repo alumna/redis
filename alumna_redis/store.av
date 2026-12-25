@@ -1,0 +1,368 @@
+// Thread-safe `RedisStore` (`const class`) implementing Alumna Backend's
+// `Cache`, `SessionStore`, `RateLimitStore`, and `GeoStore` ports.
+
+import alumna.cache { Cache }
+import alumna.error { StoreError }
+import alumna.rules { RateHit, RateLimitStore, SessionStore }
+import alumna_redis.geo { GeoStore }
+import alumna_redis.keys {
+  duration_to_px,
+  format_cache_key_prefixed,
+  format_prefixed_key,
+  parse_redis_url,
+  pttl_to_reset_sec,
+  sanitize_error
+}
+import redis
+import std.process
+import std.time
+
+// Atomic fixed-window counter: INCR + PEXPIRE on first hit (or missing TTL),
+// returning {count, pttl_ms} in a single RTT. Works on single-node and Cluster.
+const rate_limit_lua = "local n = redis.call('INCR', KEYS[1])\nif n == 1 then\n  redis.call('PEXPIRE', KEYS[1], ARGV[1])\n  return {n, tonumber(ARGV[1])}\nend\nlocal ttl = redis.call('PTTL', KEYS[1])\nif ttl < 0 then\n  redis.call('PEXPIRE', KEYS[1], ARGV[1])\n  ttl = tonumber(ARGV[1])\nend\nreturn {n, ttl}"
+pub const rate_limit_lua_sha = "7ff329b9b488dc23cefc4f9750ab34aebeb03879"
+
+pub fn parse_rate_limit_reply(reply: redis.Reply, window_ms: Int): RateHit | StoreError {
+  arr = reply.as_array() ?? return StoreError { msg: "rate limit: unexpected non-array reply" }
+  if arr.size < 2 {
+    return StoreError { msg: "rate limit: incomplete script reply" }
+  }
+  count = arr[0].as_int() ?? return StoreError { msg: "rate limit: non-integer count" }
+  pttl = arr[1].as_int() ?? window_ms
+  RateHit {
+    count: count,
+    reset_in_sec: pttl_to_reset_sec(pttl, window_ms),
+  }
+}
+
+pub const class RedisStore {
+  pool: redis.Pool?
+  cluster_client: redis.ClusterClient?
+  exec_fn: fn(Array(String)): redis.Reply | redis.RedisError
+  pub get prefix: String
+  pub get cache_prefix: String
+  pub get session_prefix: String
+  pub get rate_limit_prefix: String
+  full_cache_prefix: String
+  full_session_prefix: String
+  full_rate_limit_prefix: String
+
+  pub fn initialize(
+    self.pool,
+    self.cluster_client,
+    self.exec_fn,
+    self.prefix,
+    self.cache_prefix,
+    self.session_prefix,
+    self.rate_limit_prefix
+  ) {
+    self.full_cache_prefix = "${self.prefix}${self.cache_prefix}"
+    self.full_session_prefix = "${self.prefix}${self.session_prefix}"
+    self.full_rate_limit_prefix = "${self.prefix}${self.rate_limit_prefix}"
+  }
+
+  pub fn self.connect(
+    url: String = "redis://127.0.0.1:6379/0",
+    prefix: String = "",
+    cache_prefix: String = "alumna:cache:",
+    session_prefix: String = "alumna:sid:",
+    rate_limit_prefix: String = "alumna:rl:",
+    cluster: Bool = false,
+    pool_size: Int = 8,
+    timeout_ms: Int = 5000
+  ): RedisStore | StoreError {
+    parsed = parse_redis_url(url)?
+    if cluster {
+      if parsed.db != 0 {
+        return StoreError { msg: "redis cluster mode only supports database 0" }
+      }
+      seed = "${parsed.host}:${parsed.port}"
+      cc = redis.connect_cluster(
+        seed,
+        timeout_ms: timeout_ms,
+        username: parsed.username,
+        password: parsed.password
+      ) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      exec_c = (args: Array(String)): redis.Reply | redis.RedisError {
+        cc.command(args)
+      }
+      return RedisStore.new(
+        nil,
+        cc,
+        exec_c,
+        prefix,
+        cache_prefix,
+        session_prefix,
+        rate_limit_prefix
+      )
+    }
+
+    p = redis.connect_pool(
+      parsed.host,
+      port: parsed.port,
+      timeout_ms: timeout_ms,
+      max_conns: pool_size,
+      username: parsed.username,
+      password: parsed.password,
+      db: parsed.db
+    ) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    exec_f = (args: Array(String)): redis.Reply | redis.RedisError {
+      p.command(args)
+    }
+    RedisStore.new(
+      p,
+      nil,
+      exec_f,
+      prefix,
+      cache_prefix,
+      session_prefix,
+      rate_limit_prefix
+    )
+  }
+
+  pub fn self.from_env(
+    var_name: String = "REDIS_URL",
+    prefix: String = "",
+    cache_prefix: String = "alumna:cache:",
+    session_prefix: String = "alumna:sid:",
+    rate_limit_prefix: String = "alumna:rl:",
+    cluster: Bool = false,
+    pool_size: Int = 8,
+    timeout_ms: Int = 5000
+  ): RedisStore | StoreError {
+    url = process.env(var_name) ?? ""
+    if url.size == 0 {
+      return StoreError { msg: "missing environment variable ${var_name}" }
+    }
+    RedisStore.connect(
+      url,
+      prefix: prefix,
+      cache_prefix: cache_prefix,
+      session_prefix: session_prefix,
+      rate_limit_prefix: rate_limit_prefix,
+      cluster: cluster,
+      pool_size: pool_size,
+      timeout_ms: timeout_ms
+    )
+  }
+
+  // Dependency-injection constructor for unit tests and custom runners.
+  pub fn self.from_runner(
+    exec_fn: fn(Array(String)): redis.Reply | redis.RedisError,
+    prefix: String = "",
+    cache_prefix: String = "alumna:cache:",
+    session_prefix: String = "alumna:sid:",
+    rate_limit_prefix: String = "alumna:rl:"
+  ): RedisStore {
+    RedisStore.new(
+      nil,
+      nil,
+      exec_fn,
+      prefix,
+      cache_prefix,
+      session_prefix,
+      rate_limit_prefix
+    )
+  }
+
+  fn exec_cmd(args: Array(String)): redis.Reply | StoreError {
+    r = (self.exec_fn)(args) else e {
+      return StoreError { msg: sanitize_error(e.message()) }
+    }
+    r
+  }
+
+  fn get_str(full_key: String): String? | StoreError {
+    if p = self.pool {
+      if s = p.get(full_key) {
+        return s
+      } else err {
+        if e = err {
+          return StoreError { msg: sanitize_error(e.message()) }
+        }
+        return nil
+      }
+    }
+    reply = self.exec_cmd(["GET", full_key])?
+    if reply.is_nil() {
+      return nil
+    }
+    reply.as_string()
+  }
+
+  fn del_key(full_key: String): Void | StoreError {
+    if p = self.pool {
+      _ = p.del(full_key) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    _ = self.exec_cmd(["DEL", full_key])?
+  }
+
+  fn incr_key(full_key: String): Int | StoreError {
+    if p = self.pool {
+      v = p.incr(full_key) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return v
+    }
+    reply = self.exec_cmd(["INCR", full_key])?
+    reply.as_int() ?? return StoreError { msg: "incr: unexpected non-integer reply" }
+  }
+
+  pub fn ping: String | StoreError {
+    reply = self.exec_cmd(["PING"])?
+    reply.as_string() ?? "PONG"
+  }
+
+  pub fn close {
+    if p = self.pool {
+      p.close()
+    }
+    if cc = self.cluster_client {
+      cc.close()
+    }
+  }
+
+  fn get_bytes(full_key: String): Bytes? | StoreError {
+    if p = self.pool {
+      if bs = p.get_bytes(full_key) {
+        return bs
+      } else err {
+        if e = err {
+          return StoreError { msg: sanitize_error(e.message()) }
+        }
+        return nil
+      }
+    }
+    if cc = self.cluster_client {
+      if bs = cc.get_bytes(full_key) {
+        return bs
+      } else err {
+        if e = err {
+          return StoreError { msg: sanitize_error(e.message()) }
+        }
+        return nil
+      }
+    }
+    reply = self.exec_cmd(["GET", full_key])?
+    if reply.is_nil() {
+      return nil
+    }
+    if s = reply.as_string() {
+      return s.bytes
+    }
+    nil
+  }
+
+  fn set_px_bytes(full_key: String, value: Bytes, px: Int): Void | StoreError {
+    if p = self.pool {
+      p.set_px_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    if cc = self.cluster_client {
+      cc.set_px_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return
+    }
+    _ = self.exec_cmd(["SET", full_key, value.to_s(), "PX", px.to_s()])?
+  }
+
+  fn set_px_nx_bytes(full_key: String, value: Bytes, px: Int): Bool | StoreError {
+    if p = self.pool {
+      ok = p.set_px_nx_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return ok
+    }
+    if cc = self.cluster_client {
+      ok = cc.set_px_nx_bytes(full_key, px, value) else e {
+        return StoreError { msg: sanitize_error(e.message()) }
+      }
+      return ok
+    }
+    reply = self.exec_cmd(["SET", full_key, value.to_s(), "PX", px.to_s(), "NX"])?
+    !reply.is_nil()
+  }
+
+  fn eval_rate_limit(full_key: String, px_str: String): redis.Reply | StoreError {
+    r = self.exec_cmd(["EVALSHA", rate_limit_lua_sha, "1", full_key, px_str]) else e {
+      if e.message().contains("NOSCRIPT") {
+        return self.exec_cmd(["EVAL", rate_limit_lua, "1", full_key, px_str])
+      }
+      return e
+    }
+    r
+  }
+
+  pub fn cache: Cache {
+    store = self
+    Cache.new(
+      (key: String): Bytes? | StoreError {
+        full = format_cache_key_prefixed(store.full_cache_prefix, key)
+        store.get_bytes(full)
+      },
+      (key: String, value: Bytes, ttl: time.Duration): Void | StoreError {
+        px = duration_to_px(ttl)?
+        full = format_cache_key_prefixed(store.full_cache_prefix, key)
+        store.set_px_bytes(full, value, px)
+      },
+      (key: String, value: Bytes, ttl: time.Duration): Bool | StoreError {
+        px = duration_to_px(ttl)?
+        full = format_cache_key_prefixed(store.full_cache_prefix, key)
+        store.set_px_nx_bytes(full, value, px)
+      },
+      (key: String): Void | StoreError {
+        full = format_cache_key_prefixed(store.full_cache_prefix, key)
+        store.del_key(full)
+      },
+      (key: String): Int | StoreError {
+        full = format_cache_key_prefixed(store.full_cache_prefix, key)
+        store.incr_key(full)
+      }
+    )
+  }
+
+  pub fn session_store(ttl: time.Duration = time.Duration.hours(24)): SessionStore {
+    safe_ttl = if ttl.ns <= 0 { time.Duration.hours(24) } else { ttl }
+    store = self
+    SessionStore.new(
+      safe_ttl,
+      (id: String): String? | StoreError {
+        full = format_prefixed_key("", store.full_session_prefix, id)
+        store.get_str(full)
+      },
+      (id: String, data: String, item_ttl: time.Duration): Void | StoreError {
+        px = duration_to_px(item_ttl)?
+        full = format_prefixed_key("", store.full_session_prefix, id)
+        store.set_px_bytes(full, data.bytes, px)
+      },
+      (id: String): Void | StoreError {
+        full = format_prefixed_key("", store.full_session_prefix, id)
+        store.del_key(full)
+      }
+    )
+  }
+
+  pub fn rate_limit_store: RateLimitStore {
+    store = self
+    RateLimitStore.new((key: String, window: time.Duration): RateHit | StoreError {
+      px = duration_to_px(window)?
+      full = format_prefixed_key("", store.full_rate_limit_prefix, key)
+      reply = store.eval_rate_limit(full, px.to_s())?
+      parse_rate_limit_reply(reply, px)
+    })
+  }
+
+  pub fn geo: GeoStore {
+    GeoStore.new(self.exec_fn, self.prefix)
+  }
+}

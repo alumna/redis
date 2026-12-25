@@ -1,31 +1,16 @@
-# Changelog
+# alumna-redis Changelog
 
-## 0.3.0 - 2026-09-21
-
-### Added
-* **geo:** `Alumna::Redis#geo` returns `Alumna::Redis::Geo`. `add`, `pos`, `dist`, `hash`, `search`, `store`, and `remove`. One index is one key. The key is the global prefix plus the name. Replies keep Redis decimal strings. A missing member is nil. An empty search is an empty array. Driver failure returns `Alumna::Redis::Error`. `nx` with `xx`, `count <= 0`, and a negative radius or box size raise `ArgumentError`.
-
-### Changed
-* **performance:** optimized the whole library, with reductions from 50% to 75% of execution times for the main operations.
-
-## 0.2.0 - 2026-09-21
-
-### Changed
-* **errors:** `Alumna::Redis::Error` is a struct. Holder `new` / `from_uri` / `from_env` / `ping` / `close` return `T | Error`. Missing or empty env, empty URL, and a URI that does not parse raise `ArgumentError`.
-* **ports:** `RedisCache`, `RedisSessionStore`, and `RedisRateLimitStore` return backend `Alumna::StoreError` on driver failure. `ttl <= 0` / `window <= 0` stay `ArgumentError`.
-* **docs:** README documents the holder and port return types. Miss stays `nil`. Store-down is `StoreError`.
-
-## 0.1.0 - 2026-09-17
+## 0.4.0 - 2026-12-25
 
 ### Added
-* Requires Alumna Backend `~> 0.8.0`.
-* `Alumna::Redis` connection holder. `new(uri)`, `from_uri`, and `from_env`. `ping` and `close`.
-* Optional global key prefix. Default port prefixes: `alumna:cache:`, `alumna:sid:`, `alumna:rl:`.
-* `Alumna::Redis::Error` and `Errors.safe_message` / `Errors.wrap`. Messages never include URI userinfo.
-* Default topology is single-node `Redis::Client`. Pass `cluster: true` to open `Redis::Cluster` (any node URI; the driver discovers the rest). Cluster uses db 0. No Sentinel.
-* Cache, session, and rate limit run on Redis Cluster. Each command uses one key (rate-limit Lua uses `KEYS[1]`).
-* Redis cache keys for service get / find / fgen include a path hash-tag (`{/posts}`). Logical `Cache` keys are unchanged. This changes keys already stored in Redis. Session and rate-limit keys are unchanged.
-* `Alumna::RedisCache < Alumna::Cache`. `get` / `set` / `set_nx` / `delete` / `incr`. TTL via `SET` `PX`. Factory `Alumna::Redis#cache`.
-* `Alumna::RedisSessionStore < Alumna::SessionStore`. JSON via `JsonHelper`. Absolute TTL via `SET` `PX`. Shallow copy on get. Factory `Alumna::Redis#session_store`.
-* `Alumna::RedisRateLimitStore < Alumna::RateLimitStore`. Lua `INCR` + `PEXPIRE`. `reset_at` from `PTTL`. One key per limiter key. Factory `Alumna::Redis#rate_limit_store`.
-* GitHub CI: Redis 8.0 service, `format --check`, `crystal spec`, `preview_mt` + `execution_context`, kcov 100% on `src/` (standalone 6379). Extra job for Redis Cluster.
+
+* **Complete Avant rewrite (`alumna_redis.av`, `alumna_redis/`):** thread-safe `const class RedisStore` providing `Cache`, `SessionStore`, atomic Lua `RateLimitStore` (`EVALSHA` with automatic `NOSCRIPT` fallback), and `GeoStore` backed by `avant-redis` (`Pool` and `ClusterClient`) for Alumna Backend in Avant (`>= v0.86.0`).
+* **Zero-copy `Bytes` fast paths (`alumna_redis/store.av`):** wired `RedisStore.cache()` (`get`, `set`, `set_nx`) and `SessionStore.set` directly to `Pool` / `ClusterClient` `*_bytes` methods with precomputed key prefixes and zero `Bytes <-> String` copies, enabling end-to-end zero-copy binary `:msgpack` and adaptive LZ4 (`compress_above: 256`) caching.
+* **Redis Cluster hash-tagging (`alumna_redis/keys.av`):** adopted `alumna.parse_cache_key` to hash-tag service keys (`{service_path}`) consistently across single-node and Redis Cluster deployments, falling back to the `k:` namespace if a service path contains `{` or `}` to guarantee strict key injectivity.
+* **Input hardening (`alumna_redis/keys.av`, `alumna_redis/geo.av`):** validated bracketed IPv6 host characters, rejected `,`/`[`/`]` in hosts to prevent Cluster seed-node injection, and validated numeric coordinates and non-negative dimensions in `build_geosearch_cmd`.
+* **Tests, benchmarks & CI:** offline unit suite (**100% lines, 100% statements, 100% branches, 100% functions** across all files including `Pool` and `ClusterClient`), live Redis 7 API suite (35 assertions, 72% standalone line coverage), `--mutate-min 90` CI mutation gate (115/124 = 92% killed), `bench/bench_alumna_redis.av`, `bench/bench_cache_formats.av`, and GitHub Actions CI.
+
+### Performance
+
+* **Core ops (`bench/bench_alumna_redis.av`, Avant v0.86.0 `--release --cpu=native`, 4.4 MiB peak RSS):** `10,942 ops/s` single-thread `Cache SET+GET` (+9.3%), `10,444 ops/s` `SessionStore SET+GET`, `9,524 ops/s` `RateLimitStore.hit` (`EVALSHA`, +4.1%), `38,341 ops/s` 8-thread concurrent `Cache SET+GET` (+5.3%).
+* **Cache format comparison (`bench/bench_cache_formats.av`, 1,201 keys):** `:msgpack` + LZ4 (`compress_above: 256`) uses **76.2% less Redis RAM (4.20× reduction)** (`0.87 MiB` vs `3.65 MiB` for `:json`) and improves 50-record `:find` hit throughput by **+26.7%** (`2,512` vs `1,983 ops/s`).

@@ -1,0 +1,185 @@
+// Bottom-up offline unit tests for alumna_redis.keys.
+
+import alumna.error { StoreError }
+import alumna_redis.keys {
+  duration_to_px,
+  format_cache_key,
+  format_prefixed_key,
+  max_ttl_ms,
+  parse_redis_url,
+  pttl_to_reset_sec,
+  sanitize_error
+}
+import std.testing
+import std.time
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("parse_redis_url parses standard, auth, ipv6, and db forms", () {
+    u1 = parse_redis_url("redis://127.0.0.1") else _ { panic("u1") }
+    t.check(u1.host == "127.0.0.1" && u1.port == 6379 && u1.db == 0 && u1.username == "" && u1.password == "", "default port/db")
+
+    u2 = parse_redis_url("redis://alice:s3cr3t@cache.local:6380/2") else _ { panic("u2") }
+    t.check(u2.host == "cache.local" && u2.port == 6380 && u2.db == 2 && u2.username == "alice" && u2.password == "s3cr3t", "user:pass + db")
+
+    u3 = parse_redis_url("redis://p@ssword@127.0.0.1:6381/0") else _ { panic("u3") }
+    t.check(u3.host == "127.0.0.1" && u3.port == 6381 && u3.username == "" && u3.password == "p@ssword", "password-only with @")
+
+    u4 = parse_redis_url("redis://[::1]:6382/3") else _ { panic("u4") }
+    t.check(u4.host == "::1" && u4.port == 6382 && u4.db == 3, "ipv6 with port")
+
+    u5 = parse_redis_url("redis://[::1]/") else _ { panic("u5") }
+    t.check(u5.host == "::1" && u5.port == 6379 && u5.db == 0, "ipv6 default port + trailing slash")
+
+    u6 = parse_redis_url("redis://@127.0.0.1:9/9") else _ { panic("u6") }
+    t.check(u6.host == "127.0.0.1" && u6.port == 9 && u6.db == 9 && u6.username == "" && u6.password == "", "empty userinfo + digit 9 boundary")
+
+    u7 = parse_redis_url("redis://:pw@127.0.0.1/2147483647") else _ { panic("u7") }
+    t.check(u7.host == "127.0.0.1" && u7.username == "" && u7.password == "pw" && u7.db == 2147483647, "empty username + INT32_MAX db")
+
+    u8 = parse_redis_url("redis://[09AFaf::1.0]") else _ { panic("u8") }
+    t.check(u8.host == "09AFaf::1.0" && u8.port == 6379 && u8.db == 0, "ipv6 bare with hex boundaries")
+    nil
+  })
+
+  t.test("parse_redis_url rejects malformed inputs cleanly", () {
+    bad_urls = [
+      "",
+      "redis://127.0.0.1:6379/0\n",
+      "redis://127.0.0.1:6379/0 ",
+      "redis://127.0.0.1 ",
+      "redis://127.0.0.1:6379/0\u{7f}",
+      "rediss://127.0.0.1:6379",
+      "http://127.0.0.1:6379",
+      "redis://",
+      "redis://user:pass@",
+      "redis://:6379",
+      "redis://127.0.0.1:0",
+      "redis://127.0.0.1:65536",
+      "redis://127.0.0.1:abc",
+      "redis://127.0.0.1:999999999999",
+      "redis://127.0.0.1:6379/abc",
+      "redis://127.0.0.1:6379/2147483648",
+      "redis://127.0.0.1:6379/2147483650",
+      "redis://127.0.0.1?foo=bar",
+      "redis://127.0.0.1#frag",
+      "redis://a:b:6379",
+      "redis://[]",
+      "redis://[::1]extra",
+      "redis://[::1]:0",
+      "redis://[::1]:65536",
+      "redis://[::1]:nope",
+      "redis://[::1]:",
+      "redis://[127.0.0.1:7000,evil.host]:6379/0",
+      "redis://127.0.0.1,evil.host:6379/0",
+      "redis://bad[host]:6379/0",
+      "redis://[::g]:6379/0"
+    ]
+    all_err = true
+    for u in bad_urls {
+      if _ = parse_redis_url(u) {
+        all_err = false
+      } else _ {
+      }
+    }
+    t.check(all_err, "all invalid URLs return StoreError")
+    if _ = parse_redis_url("?q") {
+      t.check(false, "?q must fail")
+    } else e {
+      t.check(e.message().contains("query or fragment"), "? at index 0 rejected as query")
+    }
+    if _ = parse_redis_url("#f") {
+      t.check(false, "#f must fail")
+    } else e {
+      t.check(e.message().contains("query or fragment"), "# at index 0 rejected as fragment")
+    }
+    if _ = parse_redis_url("redis://[]") {
+      t.check(false, "empty ipv6 must fail")
+    } else e {
+      t.check(e.message().contains("IPv6"), "empty ipv6 reports IPv6 error")
+    }
+    if _ = parse_redis_url("redis://127.0.0.1 ") {
+      t.check(false, "space in host must fail")
+    } else e {
+      t.check(e.message().contains("whitespace"), "space byte 32 rejected as whitespace")
+    }
+    u_max = parse_redis_url("redis://127.0.0.1:65535/0") else _ { panic("65535") }
+    u_max6 = parse_redis_url("redis://[::1]:65535/0") else _ { panic("v6 65535") }
+    t.check(u_max.port == 65535 && u_max6.port == 65535, "port 65535 boundary accepted")
+    nil
+  })
+
+  t.test("sanitize_error strips credentials from URLs and preserves plain text", () {
+    t.check(sanitize_error("connect failed") == "connect failed", "no @ unchanged")
+    t.check(sanitize_error("email user@example.com") == "email user@example.com", "no scheme unchanged")
+    t.check(sanitize_error("redis://host/path@foo") == "redis://host/path@foo", "@ after slash unchanged")
+    t.check(sanitize_error("failed redis://alice:secret@127.0.0.1:6379/0") == "failed redis://***@127.0.0.1:6379/0", "strips user:pass")
+    t.check(sanitize_error("redis://onlypass@127.0.0.1") == "redis://***@127.0.0.1", "strips pass-only")
+    t.check(sanitize_error("failed redis://p@ssword@127.0.0.1:6379/0") == "failed redis://***@127.0.0.1:6379/0", "strips @ inside password")
+    t.check(sanitize_error("a http://ok/x b redis://u:pw@10.0.0.1:6379/0") == "a http://ok/x b redis://***@10.0.0.1:6379/0", "sanitizes second URL")
+    t.check(sanitize_error("redis://host:6379 contact admin@example.com") == "redis://host:6379 contact admin@example.com", "stops at whitespace before unrelated email")
+    t.check(sanitize_error("redis://@127.0.0.1") == "redis://***@127.0.0.1", "redacts @ immediately after scheme")
+    t.check(sanitize_error("x://@") == "x://***@", "redacts @ at end of string")
+    t.check(sanitize_error("x://a@b?c=1") == "x://***@b?c=1", "stops authority at ?")
+    t.check(sanitize_error("x://a@b#c") == "x://***@b#c", "stops authority at #")
+    nil
+  })
+
+  t.test("duration_to_px and pttl_to_reset_sec handle bounds and rounding", () {
+    if _ = duration_to_px(time.Duration.millis(0)) {
+      t.check(false, "0 ttl must fail")
+    } else _ {
+      t.check(true, "0 ttl rejected")
+    }
+    if _ = duration_to_px(time.Duration.millis(-5)) {
+      t.check(false, "negative ttl must fail")
+    } else _ {
+      t.check(true, "negative ttl rejected")
+    }
+    t.check((duration_to_px(time.Duration.nanos(1)) ?? 0) == 1, "sub-ms rounds up to 1 ms")
+    t.check((duration_to_px(time.Duration.millis(250)) ?? 0) == 250, "exact ms preserved")
+    t.check((duration_to_px(time.Duration.days(40000)) ?? 0) == max_ttl_ms, "clamps at 100y")
+    t.check((duration_to_px(time.Duration.nanos(9223372036854775807)) ?? 0) == max_ttl_ms, "INT64_MAX ns does not overflow")
+
+    t.check(pttl_to_reset_sec(0, 5000) == 1, "0ms pttl -> 1s (not fallback)")
+    t.check(pttl_to_reset_sec(1, 5000) == 1, "1ms -> 1s")
+    t.check(pttl_to_reset_sec(1001, 5000) == 2, "1001ms -> 2s")
+    t.check(pttl_to_reset_sec(-1, 2500) == 3, "negative pttl uses fallback")
+    t.check(pttl_to_reset_sec(-1, 0) == 1, "zero fallback returns 1")
+    t.check(pttl_to_reset_sec(-1, -500) == 1, "negative fallback returns 1")
+    t.check(pttl_to_reset_sec(1000, 5000) == 1, "exact 1000ms -> 1s")
+    t.check(pttl_to_reset_sec(9223372036854775807, 5000) > 0, "INT64_MAX pttl does not overflow")
+    nil
+  })
+
+  t.test("key prefixing and Cluster hash-tagging", () {
+    t.check(format_prefixed_key("", "", "k") == "k", "empty prefixes")
+    t.check(format_prefixed_key("shop:", "", "k") == "shop:k", "global prefix only")
+    t.check(format_prefixed_key("", "p:", "k") == "p:k", "port prefix only")
+    t.check(format_prefixed_key("shop:", "alumna:sid:", "abc") == "shop:alumna:sid:abc", "global + port prefix")
+
+    t.check(format_cache_key("shop:", "alumna:cache:", "alumna:get:6:/posts:42") == "shop:alumna:cache:s:{/posts}:get:42", "hash-tags length-prefixed get")
+    t.check(format_cache_key("shop:", "alumna:cache:", "alumna:fgen:/posts") == "shop:alumna:cache:s:{/posts}:fgen", "hash-tags fgen")
+    t.check(format_cache_key("shop:", "alumna:cache:", "alumna:find:7:6:/posts:h123") == "shop:alumna:cache:s:{/posts}:find:7:h123", "hash-tags length-prefixed find")
+    t.check(format_cache_key("shop:", "alumna:cache:", "custom:key") == "shop:alumna:cache:k:custom:key", "plain cache key uses k: namespace")
+    t.check(format_cache_key("shop:", "alumna:cache:", "{/posts}:fgen") == "shop:alumna:cache:k:{/posts}:fgen", "direct user key cannot collide with service key")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:get::42") == "alumna:cache:k:alumna:get::42", "empty get len falls back")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:get:99:/posts:42") == "alumna:cache:k:alumna:get:99:/posts:42", "oob get len falls back")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:get:6:/postsX42") == "alumna:cache:k:alumna:get:6:/postsX42", "missing colon after svc falls back")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:fgen:") == "alumna:cache:k:alumna:fgen:", "empty fgen falls back")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:find::6:/p:h") == "alumna:cache:k:alumna:find::6:/p:h", "empty find gen falls back")
+    t.check(format_cache_key("", "alumna:cache:", "alumna:find:1:nocolon") == "alumna:cache:k:alumna:find:1:nocolon", "malformed find falls back")
+    // Paths containing '{' or '}' fall back to k: so s:{path}:... stays strictly injective
+    k_fgen_brace = format_cache_key("", "", "alumna:fgen:/posts}:get:1")
+    k_get_brace = format_cache_key("", "", "alumna:get:6:/posts:1}:fgen")
+    t.check(k_fgen_brace != k_get_brace, "brace in service path cannot collide across fgen and get")
+    t.check(k_fgen_brace == "k:alumna:fgen:/posts}:get:1", "brace path falls back to k: namespace")
+    t.check(format_cache_key("", "", "alumna:fgen:/a{b") == "k:alumna:fgen:/a{b", "open brace path falls back to k: namespace")
+    t.check(format_cache_key("", "", "alumna:get:06:/posts:12") == "k:alumna:get:06:/posts:12", "leading-zero get length falls back to k: for strict injectivity")
+    t.check(format_cache_key("", "", "alumna:find:3:06:/posts:abc") == "k:alumna:find:3:06:/posts:abc", "leading-zero find length falls back to k: for strict injectivity")
+    nil
+  })
+
+  t.finish()
+}

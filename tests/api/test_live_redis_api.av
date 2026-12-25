@@ -1,0 +1,177 @@
+// Top-down API / E2E tests for alumna_redis against live Docker Redis 7,
+// mounted directly on an Alumna Backend App (Cache, SessionStore, RateLimitStore, GeoStore).
+
+import alumna { App, AppClient, Schema, ServiceConfig, Session, dig_str }
+import alumna_redis
+import alumna_redis.geo { GeoMember }
+import std.process
+import std.testing
+import std.time
+
+fn main {
+  t = std.testing.Test.new()
+  url = process.env("REDIS_URL") ?? "redis://127.0.0.1:6398/0"
+
+  t.test("full Alumna App HTTP CRUD + Cache + Session + RateLimit + Geo against live Redis", () {
+    run_prefix = "alumna_api_test_${now_us()}:"
+    store = alumna_redis.connect(url, prefix: run_prefix) else e {
+      panic("connect failed: ${e.message()}")
+    }
+    defer store.close()
+
+    t.check((store.ping() ?? "") == "PONG", "live ping")
+
+    // Mount Alumna App with Redis Cache, SessionStore, and RateLimitStore
+    sessions = Session.new(store: store.session_store(ttl: time.Duration.minutes(5)), secure: false)
+    post_schema = Schema.new().str("title", min_length: 1)
+    cache_port = store.cache()
+
+    app = App.new()
+      .session(sessions, required: false)
+      .rate_limit(5, window: time.Duration.seconds(30), store: store.rate_limit_store())
+      .memory("/posts", schema: post_schema, setup: (s: ServiceConfig) {
+        _ = s.cache(cache_port, ttl: time.Duration.seconds(30))
+      })
+
+    compiled = app.compile() else e { panic("compile: ${e.message()}") }
+    client = AppClient.new(compiled)
+
+    // 1. Create -> Get (populates Redis cache) -> Get (hits Redis cache) -> Find -> Patch
+    r_create = client.post("/posts", ["title": "hello"])
+    t.check(r_create.status() == 201, "POST /posts 201")
+    rec = r_create.json_record() else _ { panic("json_record") }
+    id = dig_str(rec, "id") ?? ""
+    t.check(id.size > 0, "created id present")
+
+    r_get1 = client.get("/posts/${id}")
+    t.check(r_get1.status() == 200 && r_get1.body_text().contains("hello"), "GET /posts/:id miss->fill 200")
+
+    r_get2 = client.get("/posts/${id}")
+    t.check(r_get2.status() == 200 && r_get2.body_text().contains("hello"), "GET /posts/:id cache hit 200")
+
+    r_find1 = client.get("/posts")
+    t.check(r_find1.status() == 200 && r_find1.body_text().contains("hello"), "GET /posts find cache fill 200")
+
+    r_patch = client.patch("/posts/${id}", ["title": "updated"])
+    t.check(r_patch.status() == 200 && r_patch.body_text().contains("updated"), "PATCH /posts/:id 200")
+
+    // 6th request exceeds rate limit (limit: 5) -> 429 Too Many Requests
+    r_limited = client.get("/posts/${id}")
+    t.check(r_limited.status() == 429, "6th request rate-limited 429 via Redis Lua script")
+
+    // 2. Direct Cache, SessionStore, RateLimitStore live checks (Pool fast paths)
+    cache = store.cache()
+    cache.set("direct:k", "val".bytes, time.Duration.seconds(10)) else _ { panic("cache set") }
+    got = cache.get("direct:k") else _ { panic("cache get") }
+    t.check((got ?? "".bytes).to_s() == "val", "direct cache get/set")
+    t.check(!(cache.set_nx("direct:k", "other".bytes, time.Duration.seconds(10)) ?? true), "direct set_nx existing false")
+    t.check(cache.set_nx("direct:nx", "first".bytes, time.Duration.seconds(10)) ?? false, "direct set_nx new true")
+    t.check((cache.incr("direct:cnt") ?? 0) >= 1, "direct incr")
+    cache.delete("direct:k") else _ { panic("cache del") }
+    cache.delete("direct:nx") else _ { panic("cache del nx") }
+    cache.delete("direct:cnt") else _ { panic("cache del cnt") }
+
+    ss = store.session_store(ttl: time.Duration.seconds(30))
+    (ss.set_fn)("live_sid", "{\"user\":\"paulo\"}", time.Duration.seconds(30)) else _ { panic("ss set") }
+    sv = (ss.get_fn)("live_sid") else _ { panic("ss get") }
+    t.check((sv ?? "") == "{\"user\":\"paulo\"}", "live session set/get")
+    (ss.delete_fn)("live_sid") else _ { panic("ss del") }
+
+    // 3. Binary MessagePack + adaptive LZ4 cache over live Redis (zero-copy Bytes)
+    mp_schema = Schema.new().str("title", min_length: 1).str("body", min_length: 1).int("views")
+    mp_app = App.new()
+      .memory("/articles", schema: mp_schema, setup: (s: ServiceConfig) {
+        _ = s.cache(cache_port, ttl: time.Duration.seconds(30), format: :msgpack, compress_above: 256)
+      })
+    mp_compiled = mp_app.compile() else e { panic("mp compile: ${e.message()}") }
+    mp_client = AppClient.new(mp_compiled)
+    long_body = "Alumna binary MessagePack + LZ4 payload over Redis. ".repeat(12)
+    r_mp_c = mp_client.post("/articles", ["title": "Binary", "body": long_body, "views": 77])
+    t.check(r_mp_c.status() == 201, "POST /articles (msgpack+lz4) 201")
+    mp_rec = r_mp_c.json_record() else _ { panic("mp json_record") }
+    mp_id = dig_str(mp_rec, "id") ?? ""
+    r_mp_g = mp_client.get("/articles/${mp_id}")
+    t.check(r_mp_g.status() == 200 && r_mp_g.body_text().contains("Alumna binary"), "GET /articles/:id (msgpack+lz4 hit) 200")
+    r_mp_f1 = mp_client.get("/articles")
+    r_mp_f2 = mp_client.get("/articles")
+    t.check(r_mp_f1.status() == 200 && r_mp_f2.status() == 200 && r_mp_f2.body_text().contains("Alumna binary"), "GET /articles (msgpack+lz4 find hit) 200")
+
+    // Raw binary with embedded NUL & non-UTF-8 bytes via Cache port
+    bin_buf = Buf.new(6)
+    bin_buf.push_byte(0)
+    bin_buf.push_byte(255)
+    bin_buf.push_byte(128)
+    bin_buf.push_byte(0)
+    bin_buf.push_byte(1)
+    bin_buf.push_byte(254)
+    bin_val = bin_buf.to_bytes()
+    cache.set("direct:bin", bin_val, time.Duration.seconds(10)) else _ { panic("cache set bin") }
+    got_bin = cache.get("direct:bin") else _ { panic("cache get bin") }
+    t.check((got_bin ?? "".bytes) == bin_val, "zero-copy Bytes roundtrips embedded NUL and non-UTF-8 bytes")
+    cache.delete("direct:bin") else _ { panic("cache del bin") }
+
+    // 4. GeoStore live checks (all units, sort orders, box/lonlat, with_hash, empty & invalid args)
+    geo = store.geo()
+    _ = geo.remove("cities", ["sp", "rj"])
+    t.check((geo.add("cities", []) ?? -1) == 0, "geo add empty")
+    t.check((geo.pos("cities", []) ?? []).size == 0, "geo pos empty")
+    t.check((geo.hash("cities", []) ?? []).size == 0, "geo hash empty")
+    t.check((geo.remove("cities", []) ?? -1) == 0, "geo remove empty")
+    added = geo.add("cities", [
+      GeoMember { longitude: "-46.6333", latitude: "-23.5505", member: "sp" },
+      GeoMember { longitude: "-43.1729", latitude: "-22.9068", member: "rj" }
+    ], nx: true, ch: true) else _ { panic("geo add") }
+    t.check(added == 2, "geo add 2 cities")
+    t.check((geo.add("cities", [GeoMember { longitude: "-46.6333", latitude: "-23.5505", member: "sp" }], xx: true) ?? -1) == 0, "geo add xx")
+    pts = geo.pos("cities", ["sp", "missing"]) else _ { panic("geo pos") }
+    t.check(pts.size == 2, "geo pos 2 entries")
+    dist_km = geo.dist("cities", "sp", "rj", unit: :km) else _ { panic("geo dist km") }
+    dist_m = geo.dist("cities", "sp", "rj", unit: :m) else _ { panic("geo dist m") }
+    dist_ft = geo.dist("cities", "sp", "rj", unit: :ft) else _ { panic("geo dist ft") }
+    dist_mi = geo.dist("cities", "sp", "rj", unit: :mi) else _ { panic("geo dist mi") }
+    t.check((dist_km ?? "").size > 0 && (dist_m ?? "").size > 0 && (dist_ft ?? "").size > 0 && (dist_mi ?? "").size > 0, "geo dist all units")
+    if _ = geo.dist("cities", "sp", "missing") {
+      t.check(false, "geo dist missing should be nil")
+    } else err {
+      t.check(err.is_nil(), "geo dist missing returns nil")
+    }
+    hashes = geo.hash("cities", ["sp", "missing"]) else _ { panic("geo hash") }
+    t.check(hashes.size == 2 && !(hashes[0].is_nil()) && hashes[1].is_nil(), "geo hash hit + nil")
+    hits = geo.search("cities", from_member: "sp", radius: "500", unit: :km, sort: :asc, with_dist: true, with_hash: true, with_coord: true) else _ { panic("geo search") }
+    t.check(hits.size == 2 && hits[0].member == "sp" && hits[1].member == "rj" && !(hits[0].hash.is_nil()), "geo search finds sp + rj with hash")
+    box_hits = geo.search("cities", from_lon: "-46.6333", from_lat: "-23.5505", box_width: "1000", box_height: "1000", unit: :km, sort: :desc, count: 1, any: true) else _ { panic("geo box search") }
+    t.check(box_hits.size == 1, "geo box search lonlat desc count+any")
+    rem = geo.remove("cities", ["sp", "rj"]) else _ { panic("geo remove") }
+    t.check(rem == 2, "geo remove 2")
+
+    // 5. from_env facade & live error/miss paths
+    env_store = alumna_redis.from_env("REDIS_URL", prefix: "alumna_env_test:") else e {
+      panic("from_env failed: ${e.message()}")
+    }
+    defer env_store.close()
+    t.check((env_store.ping() ?? "") == "PONG", "from_env live ping")
+    ec = env_store.cache()
+    if _ = ec.get("never_existed") {
+      t.check(false, "live cache miss")
+    } else err {
+      t.check(err.is_nil(), "live cache miss returns nil")
+    }
+    ec.set("not_an_int", "abc".bytes, time.Duration.seconds(10)) else _ { panic("set not_an_int") }
+    if _ = ec.incr("not_an_int") {
+      t.check(false, "incr on string must fail")
+    } else _ {
+      t.check(true, "live incr on non-integer propagates StoreError")
+    }
+    ec.delete("not_an_int") else _ { panic("del not_an_int") }
+    es = env_store.session_store(ttl: time.Duration.millis(0))
+    t.check(es.default_ttl == time.Duration.hours(24), "live session_store non-positive ttl fallback")
+    if _ = (es.get_fn)("never_existed_sid") {
+      t.check(false, "live session miss")
+    } else err {
+      t.check(err.is_nil(), "live session miss returns nil")
+    }
+    nil
+  })
+
+  t.finish()
+}

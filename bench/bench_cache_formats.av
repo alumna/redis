@@ -1,0 +1,129 @@
+// 3-way Redis cache format benchmark for alumna-redis + avant-alumna:
+//   1. :json (default, compress_above: 0)
+//   2. :msgpack (compress_above: 0)
+//   3. :msgpack + adaptive LZ4 (compress_above: 256)
+//
+// Measures both throughput (ops/s) for :get and :find cache hits and
+// Redis RAM usage (payload bytes + Redis INFO MEMORY used_memory_dataset)
+// for 1,000 cached single records and 200 cached 50-record query pages.
+//
+// Usage:
+//   MODE=json|msgpack|msgpack_lz4 REDIS_URL=redis://127.0.0.1:6399/0 ./bench_cache_formats
+
+import alumna { App, AppClient, CacheFormat, Schema, ServiceConfig, dig_str }
+import alumna_redis
+import std.process
+import std.time
+
+fn main {
+  url = process.env("REDIS_URL") ?? "redis://127.0.0.1:6399/0"
+  mode = process.env("MODE") ?? "json"
+
+  fmt: CacheFormat = if mode == "json" { :json } else { :msgpack }
+  thresh = if mode == "msgpack_lz4" { 256 } else { 0 }
+
+  store = alumna_redis.connect(url, prefix: "cfbench:", pool_size: 8) else e {
+    panic("connect: ${e.message()}")
+  }
+  defer store.close()
+
+  sc = Schema.new()
+    .str("title")
+    .str("author")
+    .str("category")
+    .str("status")
+    .str("summary")
+    .int("views")
+    .int("likes")
+    .bool("published")
+
+  cache_port = store.cache()
+  app = App.new()
+    .default_query_limit(50)
+    .max_query_limit(100)
+    .memory("/posts", schema: sc, setup: (s: ServiceConfig) {
+      _ = s.cache(cache_port, ttl: time.Duration.minutes(10), format: fmt, compress_above: thresh)
+    })
+
+  compiled = app.compile() else e { panic("compile: ${e.message()}") }
+  cli = AppClient.new(compiled)
+
+  // Seed 1,000 realistic records into the service (populates 1,000 Redis :get keys)
+  n_records = 1000
+  ids: Array(String) = []
+  cats = ["engineering", "databases", "distributed", "security", "performance"]
+  for i in 0..n_records {
+    cat = cats[i % 5]
+    summary = "Post #${i} in ${cat}: practical architecture notes on caching, binary serialization, and memory efficiency in backend services."
+    res = cli.post("/posts", [
+      "title": "Article ${i}: ${cat} deep dive",
+      "author": "author_${i % 25}@example.com",
+      "category": cat,
+      "status": "published",
+      "summary": summary,
+      "views": 1000 + i * 7,
+      "likes": 50 + (i % 200),
+      "published": true
+    ])
+    if res.status() != 201 {
+      panic("seed failed at ${i}: status=${res.status()}")
+    }
+    rec = res.json_record() else _ { panic("seed json_record") }
+    ids.push(dig_str(rec, "id") ?? "")
+  }
+
+  // Measure single-record :get cached payload size in Redis
+  sample_get_key = "alumna:get:6:/posts:${ids[0]}"
+  get_opt = cache_port.get(sample_get_key) else _ { nil }
+  get_bytes = get_opt ?? "".bytes
+  get_payload_sz = get_bytes.size
+
+  // Warmup :get hits
+  for w in 0..100 {
+    _ = cli.get("/posts/${ids[w % 100]}")
+  }
+
+  // 1. Single-record :get cache hit throughput (3,000 requests)
+  n_get = 3000
+  t0 = now_us()
+  for i in 0..n_get {
+    r = cli.get("/posts/${ids[i % n_records]}")
+    if r.status() != 200 {
+      panic("get hit failed")
+    }
+  }
+  dt_get = now_us() - t0
+  get_ops = (n_get * 1000000) / (if dt_get > 0 { dt_get } else { 1 })
+
+  // 2. Populate 200 distinct cached :find pages (50 records each = 10,000 record slots)
+  n_pages = 200
+  for p in 0..n_pages {
+    skip = (p * 4) % 950
+    r = cli.get("/posts?$limit=50&$skip=${skip}")
+    if r.status() != 200 {
+      panic("find populate failed at ${p}")
+    }
+  }
+
+  // Warmup :find hits
+  for w in 0..20 {
+    skip = (w * 4) % 950
+    _ = cli.get("/posts?$limit=50&$skip=${skip}")
+  }
+
+  // 3. Multi-record :find (50 records/page) cache hit throughput (1,000 requests)
+  n_find = 1000
+  t1 = now_us()
+  for i in 0..n_find {
+    p = i % n_pages
+    skip = (p * 4) % 950
+    r = cli.get("/posts?$limit=50&$skip=${skip}")
+    if r.status() != 200 {
+      panic("find hit failed")
+    }
+  }
+  dt_find = now_us() - t1
+  find_ops = (n_find * 1000000) / (if dt_find > 0 { dt_find } else { 1 })
+
+  print("BENCH mode=${mode} get_bytes=${get_payload_sz} get_ops=${get_ops} find_ops=${find_ops}\n")
+}

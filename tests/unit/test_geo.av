@@ -1,0 +1,221 @@
+// Bottom-up offline unit tests for alumna_redis.geo.
+
+import alumna_redis.geo {
+  GeoMember,
+  GeoSort,
+  GeoStore,
+  GeoUnit,
+  build_geoadd_cmd,
+  build_geosearch_cmd,
+  parse_geo_hashes,
+  parse_geo_hits,
+  parse_geo_pos
+}
+import redis
+import std.testing
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("GeoUnit and GeoSort wire strings", () {
+    t.check(GeoUnit.m.to_wire() == "m" && GeoUnit.km.to_wire() == "km" && GeoUnit.ft.to_wire() == "ft" && GeoUnit.mi.to_wire() == "mi", "GeoUnit wire")
+    t.check(GeoSort.asc.to_wire() == "ASC" && GeoSort.desc.to_wire() == "DESC", "GeoSort wire")
+    nil
+  })
+
+  t.test("build_geoadd_cmd and build_geosearch_cmd validation and formatting", () {
+    entries = [GeoMember { longitude: "+46.63", latitude: "-29.55", member: "sp" }]
+    cmd = build_geoadd_cmd("places", entries, nx: true, ch: true) else _ { panic("geoadd") }
+    t.check(cmd.size == 7 && cmd[0] == "GEOADD" && cmd[2] == "NX" && cmd[3] == "CH" && cmd[6] == "sp", "geoadd nx ch with + and digit 9")
+
+    cmd_xx = build_geoadd_cmd("places", entries, xx: true) else _ { panic("geoadd xx") }
+    t.check(cmd_xx[2] == "XX", "geoadd xx")
+
+    if _ = build_geoadd_cmd("places", entries, nx: true, xx: true) {
+      t.check(false, "nx+xx must fail")
+    } else _ {
+      t.check(true, "nx+xx rejected")
+    }
+    if _ = build_geoadd_cmd("places", [GeoMember { longitude: "", latitude: "1.0", member: "x" }]) {
+      t.check(false, "empty coord must fail")
+    } else _ {
+      t.check(true, "empty GEOADD coord rejected")
+    }
+    if _ = build_geoadd_cmd("places", [GeoMember { longitude: "NX", latitude: "1.0", member: "x" }]) {
+      t.check(false, "non-numeric coord must fail")
+    } else _ {
+      t.check(true, "non-numeric GEOADD coord rejected")
+    }
+    if _ = build_geoadd_cmd("places", [GeoMember { longitude: "-", latitude: "1.0", member: "x" }]) {
+      t.check(false, "sign-only coord must fail")
+    } else _ {
+      t.check(true, "sign-only GEOADD coord rejected")
+    }
+
+    s1 = build_geosearch_cmd("places", from_lon: "-46.63", from_lat: "-23.55", radius: "10", unit: :km, sort: :asc, count: 5, any: true, with_coord: true, with_dist: true, with_hash: true) else _ { panic("s1") }
+    t.check(s1[2] == "FROMLONLAT" && s1[5] == "BYRADIUS" && s1[8] == "ASC" && s1[9] == "COUNT" && s1[11] == "ANY", "geosearch lonlat radius")
+
+    s2 = build_geosearch_cmd("places", from_member: "sp", box_width: "20", box_height: "30", unit: :m, sort: :desc) else _ { panic("s2") }
+    t.check(s2.size == 9 && s2[2] == "FROMMEMBER" && s2[4] == "BYBOX" && s2[8] == "DESC", "geosearch member box omits COUNT when count=0")
+
+    bad = [
+      build_geosearch_cmd("p", radius: "5"),
+      build_geosearch_cmd("p", from_lon: "1", from_lat: "2", from_member: "a", radius: "5"),
+      build_geosearch_cmd("p", from_lon: "1", radius: "5"),
+      build_geosearch_cmd("p", from_member: "a"),
+      build_geosearch_cmd("p", from_member: "a", radius: "5", box_width: "1", box_height: "1"),
+      build_geosearch_cmd("p", from_member: "a", box_width: "1"),
+      build_geosearch_cmd("p", from_member: "a", radius: "5", count: -1),
+      build_geosearch_cmd("p", from_member: "a", radius: "5", any: true),
+      build_geosearch_cmd("p", from_lon: "bad", from_lat: "1.0", radius: "5"),
+      build_geosearch_cmd("p", from_lon: "1.0", from_lat: "bad", radius: "5"),
+      build_geosearch_cmd("p", from_member: "a", radius: "-5"),
+      build_geosearch_cmd("p", from_member: "a", radius: "abc"),
+      build_geosearch_cmd("p", from_member: "a", box_width: "-1", box_height: "5"),
+      build_geosearch_cmd("p", from_member: "a", box_width: "5", box_height: "abc")
+    ]
+    all_err = true
+    for r in bad {
+      if _ = r {
+        all_err = false
+      } else _ {
+      }
+    }
+    t.check(all_err, "all invalid geosearch args rejected")
+    nil
+  })
+
+  t.test("parse_geo_pos, parse_geo_hashes, parse_geo_hits handle all shapes", () {
+    pos_reply = redis.Reply.array([
+      redis.Reply.array([redis.Reply.str("-46.63"), redis.Reply.str("-23.55")]),
+      redis.Reply.nil_val,
+      redis.Reply.array([redis.Reply.str("only_one")]),
+      redis.Reply.int_val(99)
+    ])
+    pts = parse_geo_pos(pos_reply) else _ { panic("pos") }
+    p0_ok = if _ = pts[0] { true } else { false }
+    p1_nil = if _ = pts[1] { false } else { true }
+    p2_nil = if _ = pts[2] { false } else { true }
+    p3_nil = if _ = pts[3] { false } else { true }
+    t.check(pts.size == 4 && p0_ok && p1_nil && p2_nil && p3_nil, "parse_geo_pos shapes")
+    if _ = parse_geo_pos(redis.Reply.int_val(1)) {
+      t.check(false, "non-array pos must fail")
+    } else _ {
+      t.check(true, "non-array pos fails")
+    }
+
+    hash_reply = redis.Reply.array([redis.Reply.str("6gyf4bf"), redis.Reply.nil_val])
+    hs = parse_geo_hashes(hash_reply) else _ { panic("hash") }
+    h1_nil = if _ = hs[1] { false } else { true }
+    t.check(hs.size == 2 && (hs[0] ?? "") == "6gyf4bf" && h1_nil, "parse_geo_hashes")
+    if _ = parse_geo_hashes(redis.Reply.str("bad")) {
+      t.check(false, "non-array hash must fail")
+    } else _ {
+      t.check(true, "non-array hash fails")
+    }
+
+    plain_hits = parse_geo_hits(redis.Reply.array([redis.Reply.str("sp"), redis.Reply.str("rj")])) else _ { panic("plain") }
+    t.check(plain_hits.size == 2 && plain_hits[0].member == "sp" && plain_hits[1].member == "rj", "plain geo hits")
+
+    empty_row: Array(redis.Reply) = []
+    rich_hits = parse_geo_hits(
+      redis.Reply.array([
+        redis.Reply.array(empty_row),
+        redis.Reply.array([
+          redis.Reply.str("sp"),
+          redis.Reply.str("1.23"),
+          redis.Reply.int_val(12345),
+          redis.Reply.array([redis.Reply.str("-46.63"), redis.Reply.str("-23.55")])
+        ])
+      ]),
+      with_dist: true,
+      with_hash: true,
+      with_coord: true
+    ) else _ { panic("rich") }
+    c_ok = if _ = rich_hits[0].coord { true } else { false }
+    t.check(rich_hits.size == 1 && rich_hits[0].member == "sp" && (rich_hits[0].distance ?? "") == "1.23" && (rich_hits[0].hash ?? 0) == 12345 && c_ok, "rich geo hits")
+
+    // Truncated extra rows must not crash (bounds check on idx < row.size)
+    trunc_hits = parse_geo_hits(
+      redis.Reply.array([
+        redis.Reply.array([redis.Reply.str("a")]),
+        redis.Reply.array([redis.Reply.str("b"), redis.Reply.str("2.0")]),
+        redis.Reply.array([redis.Reply.str("c"), redis.Reply.str("3.0"), redis.Reply.int_val(99)])
+      ]),
+      with_dist: true,
+      with_hash: true,
+      with_coord: true
+    ) else _ { panic("trunc") }
+    t.check(trunc_hits.size == 3 && trunc_hits[0].distance.is_nil() && trunc_hits[1].hash.is_nil() && trunc_hits[2].coord.is_nil(), "truncated geo rows handled safely")
+
+    if _ = parse_geo_hits(redis.Reply.int_val(0)) {
+      t.check(false, "non-array hits must fail")
+    } else _ {
+      t.check(true, "non-array hits fails")
+    }
+    nil
+  })
+
+  t.test("GeoStore methods via injectable runner (success + error propagation)", () {
+    g = GeoStore.new((args: Array(String)): redis.Reply | redis.RedisError {
+      cmd = args[0]
+      if cmd == "GEOADD" {
+        return redis.Reply.int_val(1)
+      }
+      if cmd == "GEOPOS" {
+        return redis.Reply.array([redis.Reply.array([redis.Reply.str("1.0"), redis.Reply.str("2.0")])])
+      }
+      if cmd == "GEODIST" {
+        if args[2] == "missing" {
+          return redis.Reply.nil_val
+        }
+        return redis.Reply.str("12.5")
+      }
+      if cmd == "GEOHASH" {
+        return redis.Reply.array([redis.Reply.str("abc")])
+      }
+      if cmd == "GEOSEARCH" {
+        return redis.Reply.array([redis.Reply.str("sp")])
+      }
+      if cmd == "ZREM" {
+        return redis.Reply.int_val(1)
+      }
+      redis.RedisError { msg: "unknown cmd" }
+    }, "app:")
+
+    t.check((g.add("cities", []) ?? -1) == 0, "empty add returns 0")
+    t.check((g.add("cities", [GeoMember { longitude: "1.0", latitude: "2.0", member: "sp" }]) ?? -1) == 1, "add returns 1")
+    t.check((g.pos("cities", []) ?? []).size == 0, "empty pos")
+    t.check((g.pos("cities", ["sp"]) ?? []).size == 1, "pos returns 1")
+    d_hit = g.dist("cities", "sp", "rj", unit: :km) else _ { panic("dist hit") }
+    t.check((d_hit ?? "") == "12.5", "dist hit")
+    if _ = g.dist("cities", "missing", "rj") {
+      t.check(false, "dist miss should be nil")
+    } else err {
+      is_nil = if _ = err { false } else { true }
+      t.check(is_nil, "dist nil")
+    }
+    t.check((g.hash("cities", []) ?? []).size == 0, "empty hash")
+    t.check((g.hash("cities", ["sp"]) ?? []).size == 1, "hash returns 1")
+    t.check((g.search("cities", from_member: "sp", radius: "5") ?? []).size == 1, "search returns 1")
+    t.check((g.remove("cities", []) ?? -1) == 0, "empty remove")
+    t.check((g.remove("cities", ["sp"]) ?? -1) == 1, "remove returns 1")
+
+    err_geo = GeoStore.new((args: Array(String)): redis.Reply | redis.RedisError {
+      _ = args
+      redis.RedisError { msg: "boom redis://u:p@host:6379" }
+    }, "")
+    if _ = err_geo.dist("c", "a", "b") {
+      t.check(false, "error must propagate")
+    } else err {
+      if e = err {
+        t.check(e.message() == "boom redis://***@host:6379", "error sanitized")
+      } else {
+        t.check(false, "expected StoreError")
+      }
+    }
+    nil
+  })
+
+  t.finish()
+}
