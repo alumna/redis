@@ -3,6 +3,8 @@
 
 import alumna.cache { Cache }
 import alumna.error { StoreError }
+import alumna.json_codec
+import alumna.msgpack
 import alumna.rules { RateHit, RateLimitStore, SessionStore }
 import alumna_redis.geo { GeoStore }
 import alumna_redis.keys {
@@ -176,24 +178,6 @@ pub const class RedisStore {
     r
   }
 
-  fn get_str(full_key: String): String? | StoreError {
-    if p = self.pool {
-      if s = p.get(full_key) {
-        return s
-      } else err {
-        if e = err {
-          return StoreError { msg: sanitize_error(e.message()) }
-        }
-        return nil
-      }
-    }
-    reply = self.exec_cmd(["GET", full_key])?
-    if reply.is_nil() {
-      return nil
-    }
-    reply.as_string()
-  }
-
   fn del_key(full_key: String): Void | StoreError {
     if p = self.pool {
       _ = p.del(full_key) else e {
@@ -331,18 +315,38 @@ pub const class RedisStore {
     )
   }
 
-  pub fn session_store(ttl: time.Duration = time.Duration.hours(24)): SessionStore {
+  // Encodes a session JSON string into a MessagePack (+ optional LZ4) binary
+  // envelope when `compress_above > 0`, or returns raw UTF-8 bytes when `0`.
+  pub fn session_store(
+    ttl: time.Duration = time.Duration.hours(24),
+    compress_above: Int = 0
+  ): SessionStore {
     safe_ttl = if ttl.ns <= 0 { time.Duration.hours(24) } else { ttl }
     store = self
     SessionStore.new(
       safe_ttl,
       (id: String): String? | StoreError {
         full = format_prefixed_key("", store.full_session_prefix, id)
-        store.get_str(full)
+        bs = store.get_bytes(full)?
+        if bs.size >= 2 && (bs[0] == msgpack.ws_envelope_raw || bs[0] == msgpack.ws_envelope_lz4) {
+          if rec = msgpack.decode_envelope(bs) {
+            return json_codec.encode_record(rec) else _ { return nil }
+          } else _ {
+            return nil
+          }
+        }
+        bs.to_s()
       },
       (id: String, data: String, item_ttl: time.Duration): Void | StoreError {
         px = duration_to_px(item_ttl)?
         full = format_prefixed_key("", store.full_session_prefix, id)
+        if compress_above > 0 {
+          if rec = json_codec.decode_record(data) {
+            if env = msgpack.encode_envelope(rec, lz4_threshold: compress_above) {
+              return store.set_px_bytes(full, env, px)
+            } else _ { }
+          } else _ { }
+        }
         store.set_px_bytes(full, data.bytes, px)
       },
       (id: String): Void | StoreError {
