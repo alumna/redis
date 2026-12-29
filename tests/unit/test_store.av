@@ -473,5 +473,75 @@ fn main {
     nil
   })
 
+  t.test("SessionStore MessagePack + LZ4 compression and legacy JSON fallback", () {
+    kv = sync.Mutex(Hash(String, String)).new(Hash(String, String).new())
+    runner = (args: Array(String)): redis.Reply | redis.RedisError {
+      cmd = args[0]
+      if cmd == "SET" {
+        kv.with (m) { m[args[1]] = args[2] }
+        return redis.Reply.str("OK")
+      }
+      if cmd == "GET" {
+        got = kv.with (m): String? { m.get(args[1]) }
+        if v = got {
+          return redis.Reply.str(v)
+        }
+        return redis.Reply.nil_val
+      }
+      if cmd == "DEL" {
+        kv.with (m) { m.delete(args[1]) }
+        return redis.Reply.int_val(1)
+      }
+      redis.Reply.str("OK")
+    }
+    st = RedisStore.from_runner(runner)
+    ss = st.session_store(ttl: time.Duration.minutes(10), compress_above: 256)
+
+    // Small session -> 0x00 raw MessagePack envelope
+    (ss.set_fn)("s_small", "{\"u\":\"a\"}", time.Duration.minutes(5)) else _ { panic("set small") }
+    raw_small = kv.with (m): String { m.get("alumna:sid:s_small") ?? "" }
+    t.check(raw_small.size >= 2 && raw_small[0] == 0, "small session uses 0x00 raw MessagePack tag")
+    got_small = (ss.get_fn)("s_small") else _ { "" }
+    t.check((got_small ?? "").contains("\"u\":\"a\""), "small session roundtrips JSON")
+
+    // Large repetitive session -> 0x01 LZ4-compressed MessagePack envelope
+    big_val = repeat_byte(65, 1024)
+    big_json = "{\"u\":\"b\",\"pad\":\"${big_val}\"}"
+    (ss.set_fn)("s_big", big_json, time.Duration.minutes(5)) else _ { panic("set big") }
+    raw_big = kv.with (m): String { m.get("alumna:sid:s_big") ?? "" }
+    t.check(raw_big.size >= 2 && raw_big[0] == 1, "large session uses 0x01 LZ4 tag")
+    t.check(raw_big.size < 200, "LZ4 session shrinks 1KB payload")
+    got_big = (ss.get_fn)("s_big") else _ { "" }
+    t.check((got_big ?? "").contains(big_val), "LZ4 session roundtrips exact 1KB payload")
+
+    // Legacy plain JSON entry in Redis reads transparently
+    kv.with (m) { m["alumna:sid:s_legacy"] = "{\"u\":\"legacy\"}" }
+    got_leg = (ss.get_fn)("s_legacy") else _ { "" }
+    t.check((got_leg ?? "") == "{\"u\":\"legacy\"}", "legacy plain JSON session read transparently")
+
+    // Corrupt 0x01 envelope returns nil cleanly
+    kv.with (m) { m["alumna:sid:s_bad"] = "\x01badlz4" }
+    got_bad = (ss.get_fn)("s_bad") else _ { "err" }
+    t.check(got_bad.is_nil(), "corrupt LZ4 session envelope returns nil")
+
+    // Missing session returns nil
+    got_miss = (ss.get_fn)("s_missing") else _ { "err" }
+    t.check(got_miss.is_nil(), "missing compressed session returns nil")
+
+    // Mixed-fleet / rollback regression: compress_above: 0 reader transparently
+    // decodes both 0x00 raw MessagePack and 0x01 LZ4 sessions written by compress_above: 256.
+    ss_plain = st.session_store(ttl: time.Duration.minutes(10), compress_above: 0)
+    got_plain_small = (ss_plain.get_fn)("s_small") else _ { "" }
+    t.check((got_plain_small ?? "").contains("\"u\":\"a\""), "plain reader decodes 0x00 MessagePack session")
+    got_plain_big = (ss_plain.get_fn)("s_big") else _ { "" }
+    t.check((got_plain_big ?? "").contains(big_val), "plain reader decodes 0x01 LZ4 session")
+
+    // Non-JSON payload falls back to raw UTF-8
+    (ss.set_fn)("s_raw", "not-json", time.Duration.minutes(5)) else _ { panic("set raw") }
+    got_raw = (ss.get_fn)("s_raw") else _ { "" }
+    t.check((got_raw ?? "") == "not-json", "non-JSON fallback stores and reads raw UTF-8")
+    nil
+  })
+
   t.finish()
 }

@@ -1,5 +1,15 @@
 # alumna-redis Changelog
 
+## 0.5.0 - 2026-12-29
+
+### Added
+
+* **MessagePack + threshold LZ4 session storage (`alumna_redis/store.av`):** added optional `compress_above: Int = 0` to `RedisStore.session_store(ttl:, compress_above:)` encoding session JSON payloads into `alumna.msgpack` binary envelopes (`0x00` raw MessagePack, `0x01` LZ4 when raw size `>= compress_above` and strictly smaller). Reads unconditionally decode both binary envelopes (`0x00`/`0x01`) and legacy plain JSON strings for zero-downtime rollouts and rollbacks.
+
+### Changed
+
+* Updated `alumna` dependency to `v0.5.0`.
+
 ## 0.4.0 - 2026-12-25
 
 ### Added
